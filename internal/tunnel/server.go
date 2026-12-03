@@ -1283,9 +1283,7 @@ func (s *Server) handleStream(stream *quic.Stream, peerName string) {
 	}
 	defer targetConn.Close()
 
-	// Splice the QUIC stream and the target conn using the shared copy +
-	// graceful-close dance (also used by the reverse-forward path).
-	s.spliceStream(stream, targetConn, target,
+	splice(stream, targetConn, time.Duration(s.config.QUIC.StreamCloseTimeoutSec)*time.Second, target,
 		func(n int64) {
 			s.bytesReceived.Add(uint64(n))
 			if pc != nil && n > 0 {

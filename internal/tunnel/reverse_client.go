@@ -108,7 +108,7 @@ func (c *Client) handleReverseStream(stream *quic.Stream) {
 
 	// stream->target is data received from the server; target->stream is
 	// data sent back to the server.
-	c.spliceStream(stream, targetConn, targetAddr,
+	splice(stream, targetConn, time.Duration(c.config.QUIC.StreamCloseTimeoutSec)*time.Second, targetAddr,
 		func(n int64) { c.bytesReceived.Add(uint64(n)) },
 		func(n int64) { c.bytesSent.Add(uint64(n)) })
 }
@@ -141,65 +141,4 @@ func (c *Client) isReverseTargetAllowed(target string) bool {
 		}
 	}
 	return false
-}
-
-// spliceStream runs the two-way copy between a QUIC stream and a plain conn,
-// then the graceful-close / StreamCloseTimeoutSec drain dance. It is the
-// reverse-path twin of handleStream's splice logic; the forward path is left
-// untouched. onRecv reports bytes copied stream->other (tunnel receive
-// direction) and onSent reports bytes copied other->stream (send direction);
-// either may be nil. Cancelling the stream unblocks a stuck copy.
-func (c *Client) spliceStream(stream *quic.Stream, other net.Conn, logTarget string, onRecv, onSent func(n int64)) {
-	errCh := make(chan error, 2)
-
-	// stream -> other (data received from the server over QUIC).
-	go func() {
-		bufPtr := proxyCopyPool.Get().(*[]byte)
-		defer proxyCopyPool.Put(bufPtr)
-
-		n, err := io.CopyBuffer(other, stream, *bufPtr)
-		if onRecv != nil {
-			onRecv(n)
-		}
-		errCh <- err
-	}()
-
-	// other -> stream (data sent back to the server over QUIC).
-	go func() {
-		bufPtr := proxyCopyPool.Get().(*[]byte)
-		defer proxyCopyPool.Put(bufPtr)
-
-		n, err := io.CopyBuffer(stream, other, *bufPtr)
-		if onSent != nil {
-			onSent(n)
-		}
-		errCh <- err
-	}()
-
-	firstErr := <-errCh
-	slog.Debug("reverse: first copy done", "component", "reverse", "target", logTarget, "err", firstErr)
-
-	// If the first copy ended with an error (not clean EOF), the transfer
-	// is already broken — no point waiting for the other half to drain.
-	// Cancel the stream now so the second goroutine unblocks immediately.
-	if firstErr != nil {
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-	}
-
-	done := make(chan struct{})
-	go func() { <-errCh; close(done) }()
-
-	timer := time.NewTimer(time.Duration(c.config.QUIC.StreamCloseTimeoutSec) * time.Second)
-	defer timer.Stop()
-
-	select {
-	case <-done:
-		slog.Debug("reverse: stream closed cleanly", "component", "reverse", "target", logTarget)
-	case <-timer.C:
-		slog.Debug("reverse: stream close timeout, forcing cancel", "component", "reverse", "target", logTarget)
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-		<-done
-	}
 }

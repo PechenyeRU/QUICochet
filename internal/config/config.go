@@ -327,7 +327,7 @@ type QUICConfig struct {
 	MaxStreamReceiveWindow     int `json:"max_stream_receive_window"`     // per-stream flow control cap in bytes (default 32 MB)
 	MaxConnectionReceiveWindow int `json:"max_connection_receive_window"` // per-connection flow control cap in bytes (default 128 MB)
 	PoolSize                   int `json:"pool_size"`                     // QUIC connection pool size, client only (default 8)
-	StreamCloseTimeoutSec      int `json:"stream_close_timeout_sec"`      // seconds before force-canceling a closing stream (default 10)
+	StreamCloseTimeoutSec      int `json:"stream_close_timeout_sec"`      // idle seconds allowed on a half-closed stream before both sides are aborted (default 10)
 
 	// MaxIncomingStreams is the maximum number of concurrent bidirectional
 	// QUIC streams accepted per connection. quic-go's default is 100,

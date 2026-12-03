@@ -707,67 +707,22 @@ func (c *Client) handleStream(target string, tcpConn net.Conn) error {
 	slog.Debug("stream: opened", "component", "quic", "target", target, "stream_id", int64(stream.StreamID()), "elapsed", time.Since(openStart).Round(time.Millisecond))
 	defer stream.Close()
 
-	targetData := []byte(target)
-	if len(targetData) > 255 {
+	if len(target) > 255 {
 		return fmt.Errorf("target address too long")
 	}
 
-	header := []byte{byte(len(targetData))}
-	_, err = stream.Write(header)
-	if err != nil {
+	// Header and target in one write so they leave in one STREAM frame.
+	header := make([]byte, 1+len(target))
+	header[0] = byte(len(target))
+	copy(header[1:], target)
+	if _, err = stream.Write(header); err != nil {
 		return err
 	}
-	_, err = stream.Write(targetData)
-	if err != nil {
-		return err
-	}
 
-	errCh := make(chan error, 2)
-
-	go func() {
-		bufPtr := proxyCopyPool.Get().(*[]byte)
-		defer proxyCopyPool.Put(bufPtr)
-
-		n, err := io.CopyBuffer(stream, tcpConn, *bufPtr)
-		c.bytesSent.Add(uint64(n))
-		errCh <- err
-	}()
-
-	go func() {
-		bufPtr := proxyCopyPool.Get().(*[]byte)
-		defer proxyCopyPool.Put(bufPtr)
-
-		n, err := io.CopyBuffer(tcpConn, stream, *bufPtr)
-		c.bytesReceived.Add(uint64(n))
-		errCh <- err
-	}()
-
-	firstErr := <-errCh
-	slog.Debug("stream: first copy done", "component", "quic", "stream_id", int64(stream.StreamID()), "target", target, "err", firstErr)
-
-	// If the first copy ended with an error (not clean EOF), the transfer
-	// is already broken — no point waiting for the other half to drain.
-	// Cancel the stream now so the second goroutine unblocks immediately.
-	if firstErr != nil {
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-	}
-
-	done := make(chan struct{})
-	go func() { <-errCh; close(done) }()
-
-	timer := time.NewTimer(time.Duration(c.config.QUIC.StreamCloseTimeoutSec) * time.Second)
-	defer timer.Stop()
-
-	select {
-	case <-done:
-		slog.Debug("stream: closed cleanly", "component", "quic", "stream_id", int64(stream.StreamID()), "target", target)
-	case <-timer.C:
-		slog.Debug("stream: close timeout, forcing cancel", "component", "quic", "stream_id", int64(stream.StreamID()), "target", target, "timeout_sec", c.config.QUIC.StreamCloseTimeoutSec)
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-		<-done
-	}
+	splice(stream, tcpConn, time.Duration(c.config.QUIC.StreamCloseTimeoutSec)*time.Second, target,
+		func(n int64) { c.bytesReceived.Add(uint64(n)) },
+		func(n int64) { c.bytesSent.Add(uint64(n)) })
+	slog.Debug("stream: closed", "component", "quic", "stream_id", int64(stream.StreamID()), "target", target)
 	return nil
 }
 

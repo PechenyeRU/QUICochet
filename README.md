@@ -495,7 +495,7 @@ The defaults below are sized to saturate realistic WAN links end-to-end, includi
 | `quic.max_idle_timeout_sec` | `10` | Drop an idle QUIC connection after this many seconds |
 | `quic.max_stream_receive_window` | `33554432` (32 MB) | Per-stream flow-control cap; lets a single stream saturate ~2.5 Gbps at 100 ms RTT |
 | `quic.max_connection_receive_window` | `134217728` (128 MB) | Per-connection flow-control cap |
-| `quic.stream_close_timeout_sec` | `10` | Force-cancel a stream if the second copy direction hasn't drained within this window |
+| `quic.stream_close_timeout_sec` | `10` | After one side of a proxied connection closes (EOF is forwarded as a half-close), abort the other direction once it has been idle for this many seconds |
 | `quic.congestion_control` | `"auto"` | `"auto"` (default, BBRv3 with CUBIC fallback), `"cubic"`, `"bbrv1"`, or forced experimental `"bbrv3"`. See [Congestion Control](#congestion-control) — BBR avoids CUBIC's collapse on lossy paths |
 | `quic.packet_threshold` | `128` | Packet-reorder threshold for fast loss detection. See [Packet Reorder Threshold](#packet-reorder-threshold). RFC 9002 default is 3; we raise it to 128 to survive Go-scheduler burst + WAN jitter. |
 | `quic.max_incoming_streams` | `100000` | Hard cap on concurrent bidirectional QUIC streams **per connection**. See [Scaling for Many Clients](#scaling-for-many-clients) |

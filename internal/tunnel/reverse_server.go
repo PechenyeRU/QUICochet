@@ -2,7 +2,6 @@ package tunnel
 
 import (
 	"context"
-	"io"
 	"log/slog"
 	"net"
 	"time"
@@ -174,7 +173,7 @@ func (s *Server) handleReverseConn(tcpConn net.Conn, target, peer string) {
 		"component", "reverse", "peer", peer, "target", target, "stream_id", int64(stream.StreamID()), "remote", tcpConn.RemoteAddr())
 
 	pc := s.peerCountersByName(peer)
-	s.spliceStream(stream, tcpConn, target,
+	splice(stream, tcpConn, time.Duration(s.config.QUIC.StreamCloseTimeoutSec)*time.Second, target,
 		func(n int64) {
 			s.bytesReceived.Add(uint64(n))
 			if pc != nil && n > 0 {
@@ -189,68 +188,4 @@ func (s *Server) handleReverseConn(tcpConn net.Conn, target, peer string) {
 				pc.touch()
 			}
 		})
-}
-
-// spliceStream runs the two-way copy between a QUIC stream and a plain
-// conn, then the graceful-close / StreamCloseTimeoutSec drain dance. It
-// is the shared core of the forward (handleStream) and reverse
-// (handleReverseConn) paths so both behave identically. onRecv reports
-// bytes copied stream->other (the tunnel receive direction) and onSent
-// reports bytes copied other->stream (the send direction); either may be
-// nil. Cancelling the stream unblocks a stuck copy.
-func (s *Server) spliceStream(stream *quic.Stream, other net.Conn, logTarget string, onRecv, onSent func(n int64)) {
-	errCh := make(chan error, 2)
-
-	// stream -> other (data received from the peer over QUIC).
-	go func() {
-		bufPtr := proxyCopyPool.Get().(*[]byte)
-		defer proxyCopyPool.Put(bufPtr)
-
-		n, err := io.CopyBuffer(other, stream, *bufPtr)
-		if onRecv != nil {
-			onRecv(n)
-		}
-		slog.Debug("upload finished", "component", "quic", "target", logTarget, "bytes", n, "error", err)
-		errCh <- err
-	}()
-
-	// other -> stream (data sent to the peer over QUIC).
-	go func() {
-		bufPtr := proxyCopyPool.Get().(*[]byte)
-		defer proxyCopyPool.Put(bufPtr)
-
-		n, err := io.CopyBuffer(stream, other, *bufPtr)
-		if onSent != nil {
-			onSent(n)
-		}
-		slog.Debug("download finished", "component", "quic", "target", logTarget, "bytes", n, "error", err)
-		errCh <- err
-	}()
-
-	firstErr := <-errCh
-	slog.Debug("first copy done, closing", "component", "quic", "target", logTarget, "err", firstErr)
-
-	// If the first copy ended with an error (not clean EOF), the transfer
-	// is already broken — no point waiting for the other half to drain.
-	// Cancel the stream now so the second goroutine unblocks immediately.
-	if firstErr != nil {
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-	}
-
-	done := make(chan struct{})
-	go func() { <-errCh; close(done) }()
-
-	timer := time.NewTimer(time.Duration(s.config.QUIC.StreamCloseTimeoutSec) * time.Second)
-	defer timer.Stop()
-
-	select {
-	case <-done:
-	case <-timer.C:
-		slog.Debug("stream close timeout, aborting", "component", "quic", "target", logTarget)
-		stream.CancelRead(0)
-		stream.CancelWrite(0)
-		<-done
-	}
-	slog.Debug("stream fully closed", "component", "quic", "target", logTarget)
 }
