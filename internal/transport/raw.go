@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -70,6 +71,8 @@ type RawTransport struct {
 	// that fd. shutPipe[1] is set to -1 under the mutex on Close.
 	pipeMu   sync.Mutex
 	shutPipe [2]int
+	// shut mirrors every write to shutPipe so Receive sees it without a syscall.
+	shut atomic.Bool
 
 	// Buffer pool for receive (need to strip IP/port headers before copying to caller)
 	bufPool sync.Pool
@@ -284,13 +287,12 @@ func (t *RawTransport) sendIPv6Sendmsg(payload []byte, dstIP net.IP, dstPort uin
 	binary.BigEndian.PutUint16(buf[2:4], dstPort)
 	copy(buf[portHL:], payload)
 
-	dest := &unix.SockaddrInet6{}
-	copy(dest.Addr[:], dstIP16)
+	dest := netip.AddrPortFrom(netip.AddrFrom16([16]byte(dstIP16)), 0)
 
 	oobPtr := oobPool6.Get().(*[]byte)
 	buildPktinfo6(*oobPtr, src)
 
-	err := unix.Sendmsg(t.sendFd6, buf, *oobPtr, dest, 0)
+	err := sendmsgTo(t.sendFd6, buf, *oobPtr, dest, 0)
 	oobPool6.Put(oobPtr)
 	sendBufPool.Put(bufPtr)
 
@@ -324,13 +326,12 @@ func (t *RawTransport) sendIPv4Sendmsg(payload []byte, dstIP net.IP, dstPort uin
 	binary.BigEndian.PutUint16(buf[2:4], dstPort)
 	copy(buf[portHL:], payload)
 
-	dest := &unix.SockaddrInet4{}
-	copy(dest.Addr[:], dstIP4)
+	dest := netip.AddrPortFrom(netip.AddrFrom4([4]byte(dstIP4)), 0)
 
 	oobPtr := oobPool4.Get().(*[]byte)
 	buildPktinfo4(*oobPtr, src)
 
-	err := unix.Sendmsg(t.sendFd, buf, *oobPtr, dest, 0)
+	err := sendmsgTo(t.sendFd, buf, *oobPtr, dest, 0)
 	oobPool4.Put(oobPtr)
 	sendBufPool.Put(bufPtr)
 
@@ -382,10 +383,7 @@ func (t *RawTransport) sendIPv4(payload []byte, dstIP net.IP, dstPort uint16) er
 	// ── Payload ──
 	copy(buf[ipHL+portHL:], payload)
 
-	var destAddr syscall.SockaddrInet4
-	copy(destAddr.Addr[:], dstIP4)
-
-	err := syscall.Sendto(t.rawFd, buf, 0, &destAddr)
+	err := sendtoIP(t.rawFd, buf, netip.AddrFrom4([4]byte(dstIP4)))
 	sendBufPool.Put(bufPtr)
 
 	if err != nil {
@@ -422,10 +420,7 @@ func (t *RawTransport) sendIPv6(payload []byte, dstIP net.IP, dstPort uint16) er
 	// ── Payload ──
 	copy(buf[portHL:], payload)
 
-	var destAddr syscall.SockaddrInet6
-	copy(destAddr.Addr[:], dstIP16)
-
-	err := syscall.Sendto(t.rawFd6, buf, 0, &destAddr)
+	err := sendtoIP(t.rawFd6, buf, netip.AddrFrom16([16]byte(dstIP16)))
 	sendBufPool.Put(bufPtr)
 
 	if err != nil {
@@ -439,93 +434,75 @@ func (t *RawTransport) sendIPv6(payload []byte, dstIP net.IP, dstPort uint16) er
 // it is shared with the icmp transport. Raw sockets require header
 // stripping (v4 carries the IP header in the read, v6 strips it),
 // done inside tryRecvIPv4 / tryRecvIPv6.
-func (t *RawTransport) Receive(dst []byte) (int, net.IP, uint16, error) {
+func (t *RawTransport) Receive(dst []byte) (int, netip.AddrPort, error) {
 	if t.closed.Load() {
-		return 0, nil, 0, ErrConnectionClosed
+		return 0, netip.AddrPort{}, ErrConnectionClosed
 	}
 
 	bufPtr := t.bufPool.Get().(*[]byte)
-	buf := *bufPtr
 	defer t.bufPool.Put(bufPtr)
 
-	return dualPollRecv(t.recvFd, t.recvFd6, t.shutPipe[0],
-		func() (int, net.IP, uint16, bool, error) { return t.tryRecvIPv4(dst, buf) },
-		func() (int, net.IP, uint16, bool, error) { return t.tryRecvIPv6(dst, buf) },
-	)
+	return dualPollRecv(t, t.recvFd, t.recvFd6, t.shutPipe[0], &t.shut, dst, *bufPtr)
 }
 
 // tryRecvIPv4 does a single non-blocking read from recvFd. Returns
 // the matching packet, retry=true when the read produced no usable
 // packet (EAGAIN, malformed), or an error other than EAGAIN/EINTR.
-func (t *RawTransport) tryRecvIPv4(dst, buf []byte) (n int, srcIP net.IP, srcPort uint16, retry bool, err error) {
-	rn, from, rerr := syscall.Recvfrom(t.recvFd, buf, syscall.MSG_DONTWAIT)
+func (t *RawTransport) tryRecvIPv4(dst, buf []byte) (n int, src netip.AddrPort, retry bool, err error) {
+	rn, from, rerr := recvfromInet4(t.recvFd, buf, syscall.MSG_DONTWAIT)
 	if rerr == syscall.EAGAIN || rerr == syscall.EINTR {
-		return 0, nil, 0, true, nil
+		return 0, netip.AddrPort{}, true, nil
 	}
 	if rerr != nil {
-		return 0, nil, 0, false, fmt.Errorf("recvfrom: %w", rerr)
+		return 0, netip.AddrPort{}, false, fmt.Errorf("recvfrom: %w", rerr)
 	}
 	if rn < 20 {
-		return 0, nil, 0, true, nil
+		return 0, netip.AddrPort{}, true, nil
 	}
 	ihl := int(buf[0]&0x0f) * 4
 	if rn < ihl+4 {
-		return 0, nil, 0, true, nil
-	}
-	sa, ok := from.(*syscall.SockaddrInet4)
-	if !ok {
-		return 0, nil, 0, true, nil
+		return 0, netip.AddrPort{}, true, nil
 	}
 	if len(t.peerSpoofSet4) > 0 {
-		var key [4]byte = sa.Addr
-		if _, ok := t.peerSpoofSet4[key]; !ok {
-			return 0, nil, 0, true, nil
+		if _, ok := t.peerSpoofSet4[from]; !ok {
+			return 0, netip.AddrPort{}, true, nil
 		}
 	}
-	srcIP = net.IP(make([]byte, 4))
-	copy(srcIP, sa.Addr[:])
-	srcPort = binary.BigEndian.Uint16(buf[ihl : ihl+2])
+	srcPort := binary.BigEndian.Uint16(buf[ihl : ihl+2])
 	payload := buf[ihl+4 : rn]
 	if len(payload) == 0 {
-		return 0, nil, 0, true, nil
+		return 0, netip.AddrPort{}, true, nil
 	}
 	copied := copy(dst, payload)
-	return copied, srcIP, srcPort, false, nil
+	return copied, netip.AddrPortFrom(netip.AddrFrom4(from), srcPort), false, nil
 }
 
 // tryRecvIPv6 mirrors tryRecvIPv4 for the v6 socket. v6 raw recv
 // returns just the upper-layer payload (no IP header), so the parsing
 // is shorter.
-func (t *RawTransport) tryRecvIPv6(dst, buf []byte) (n int, srcIP net.IP, srcPort uint16, retry bool, err error) {
-	rn, from, rerr := syscall.Recvfrom(t.recvFd6, buf, syscall.MSG_DONTWAIT)
+func (t *RawTransport) tryRecvIPv6(dst, buf []byte) (n int, src netip.AddrPort, retry bool, err error) {
+	rn, from, rerr := recvfromInet6(t.recvFd6, buf, syscall.MSG_DONTWAIT)
 	if rerr == syscall.EAGAIN || rerr == syscall.EINTR {
-		return 0, nil, 0, true, nil
+		return 0, netip.AddrPort{}, true, nil
 	}
 	if rerr != nil {
-		return 0, nil, 0, false, fmt.Errorf("recvfrom ipv6: %w", rerr)
+		return 0, netip.AddrPort{}, false, fmt.Errorf("recvfrom ipv6: %w", rerr)
 	}
 	if rn < 4 {
-		return 0, nil, 0, true, nil
-	}
-	sa, ok := from.(*syscall.SockaddrInet6)
-	if !ok {
-		return 0, nil, 0, true, nil
+		return 0, netip.AddrPort{}, true, nil
 	}
 	if len(t.peerSpoofSet6) > 0 {
-		var key [16]byte = sa.Addr
-		if _, ok := t.peerSpoofSet6[key]; !ok {
-			return 0, nil, 0, true, nil
+		if _, ok := t.peerSpoofSet6[from]; !ok {
+			return 0, netip.AddrPort{}, true, nil
 		}
 	}
-	srcIP = net.IP(make([]byte, 16))
-	copy(srcIP, sa.Addr[:])
-	srcPort = binary.BigEndian.Uint16(buf[0:2])
+	srcPort := binary.BigEndian.Uint16(buf[0:2])
 	payload := buf[4:rn]
 	if len(payload) == 0 {
-		return 0, nil, 0, true, nil
+		return 0, netip.AddrPort{}, true, nil
 	}
 	copied := copy(dst, payload)
-	return copied, srcIP, srcPort, false, nil
+	return copied, netip.AddrPortFrom(netip.AddrFrom16(from), srcPort), false, nil
 }
 
 // Close closes the transport
@@ -538,6 +515,7 @@ func (t *RawTransport) SetReadDeadline(deadline time.Time) error {
 	}
 	t.pipeMu.Lock()
 	defer t.pipeMu.Unlock()
+	t.shut.Store(true)
 	if t.shutPipe[1] >= 0 {
 		syscall.Write(t.shutPipe[1], []byte{0})
 	}
@@ -552,6 +530,7 @@ func (t *RawTransport) Close() error {
 	// Signal + close shutdown pipe under pipeMu so any concurrent
 	// SetReadDeadline can't race on the write fd.
 	t.pipeMu.Lock()
+	t.shut.Store(true)
 	if t.shutPipe[1] >= 0 {
 		syscall.Write(t.shutPipe[1], []byte{0})
 		syscall.Close(t.shutPipe[1])

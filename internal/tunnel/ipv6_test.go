@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -334,7 +335,7 @@ func (c *capturingTransport) Send(payload []byte, dstIP net.IP, dstPort uint16) 
 	c.lastPrt = dstPort
 	return nil
 }
-func (c *capturingTransport) Receive(buf []byte) (int, net.IP, uint16, error) {
+func (c *capturingTransport) Receive(buf []byte) (int, netip.AddrPort, error) {
 	// Block forever — the routing tests never read.
 	select {}
 }

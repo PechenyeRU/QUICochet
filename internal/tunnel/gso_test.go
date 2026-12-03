@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -33,8 +34,8 @@ func (t *gsoCapturingTransport) Send(payload []byte, dstIP net.IP, dstPort uint1
 	t.singles = append(t.singles, gsoCapturedWrite{payload: append([]byte(nil), payload...), ip: append(net.IP(nil), dstIP...), port: dstPort})
 	return t.err
 }
-func (t *gsoCapturingTransport) Receive([]byte) (int, net.IP, uint16, error) {
-	return 0, nil, 0, net.ErrClosed
+func (t *gsoCapturingTransport) Receive([]byte) (int, netip.AddrPort, error) {
+	return 0, netip.AddrPort{}, net.ErrClosed
 }
 func (t *gsoCapturingTransport) Close() error             { return nil }
 func (t *gsoCapturingTransport) LocalPort() uint16        { return 0 }

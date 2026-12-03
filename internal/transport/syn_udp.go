@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -80,6 +81,9 @@ type SynUDPTransport struct {
 	// fd, and writing to it would corrupt that fd.
 	pipeMu   sync.Mutex
 	shutPipe [2]int
+	// shut mirrors every write to shutPipe so the receive loops see it
+	// without a syscall.
+	shut atomic.Bool
 }
 
 // NewSynUDPTransport creates a new asymmetric SYN+UDP transport. Role
@@ -322,8 +326,7 @@ func (t *SynUDPTransport) sendSyn(payload []byte, dstIP net.IP, dstPort uint16) 
 		mtu = 1500
 	}
 
-	var dest syscall.SockaddrInet4
-	copy(dest.Addr[:], dst4)
+	dest := netip.AddrFrom4([4]byte(dst4))
 
 	// Work buffer from pool: layout is [0:ipHL] IP header, [ipHL:] TCP segment.
 	bufPtr := sendBufPool.Get().(*[]byte)
@@ -363,7 +366,7 @@ func (t *SynUDPTransport) sendSyn(payload []byte, dstIP net.IP, dstPort uint16) 
 	if fullSize <= mtu {
 		// Single packet: write IP header in place at buf[0:20]
 		writeIPHeader(buf[:ipHL], srcIP, dst4, 0, 0, false, syscall.IPPROTO_TCP, tcpSegLen)
-		if err := t.sendRaw(t.synFd, buf[:fullSize], &dest); err != nil {
+		if err := t.sendRaw(t.synFd, buf[:fullSize], dest); err != nil {
 			return err
 		}
 		t.pool.RecordSendV4(srcIdx)
@@ -372,7 +375,7 @@ func (t *SynUDPTransport) sendSyn(payload []byte, dstIP net.IP, dstPort uint16) 
 
 	// Need IP fragmentation. Send the TCP segment across multiple fragments;
 	// each fragment reuses a pool buffer for its [IP header | data] layout.
-	if err := t.sendFragmentedInPlace(srcIP, dst4, tcpSeg, mtu, syscall.IPPROTO_TCP, t.synFd, &dest); err != nil {
+	if err := t.sendFragmentedInPlace(srcIP, dst4, tcpSeg, mtu, syscall.IPPROTO_TCP, t.synFd, dest); err != nil {
 		return err
 	}
 	t.pool.RecordSendV4(srcIdx)
@@ -422,10 +425,7 @@ func (t *SynUDPTransport) sendUDP(payload []byte, dstIP net.IP, dstPort uint16) 
 	// UDP checksum
 	binary.BigEndian.PutUint16(udp[6:8], udpChecksum(src[:], dst4, udp[:udpHL+len(payload)]))
 
-	var dest syscall.SockaddrInet4
-	copy(dest.Addr[:], dst4)
-
-	err := syscall.Sendto(t.udpSendFd, buf, 0, &dest)
+	err := sendtoIP(t.udpSendFd, buf, netip.AddrFrom4([4]byte(dst4)))
 	sendBufPool.Put(bufPtr)
 	if err != nil {
 		return err
@@ -436,9 +436,9 @@ func (t *SynUDPTransport) sendUDP(payload []byte, dstIP net.IP, dstPort uint16) 
 
 // ── Receive ──
 
-func (t *SynUDPTransport) Receive(buf []byte) (int, net.IP, uint16, error) {
+func (t *SynUDPTransport) Receive(buf []byte) (int, netip.AddrPort, error) {
 	if t.closed.Load() {
-		return 0, nil, 0, ErrConnectionClosed
+		return 0, netip.AddrPort{}, ErrConnectionClosed
 	}
 	if t.isServ {
 		if t.isIPv6 {
@@ -450,57 +450,42 @@ func (t *SynUDPTransport) Receive(buf []byte) (int, net.IP, uint16, error) {
 }
 
 // receiveUDP reads from the standard UDP socket (client mode).
-func (t *SynUDPTransport) receiveUDP(buf []byte) (int, net.IP, uint16, error) {
-	n, addr, err := t.udpRecvConn.ReadFromUDP(buf)
+func (t *SynUDPTransport) receiveUDP(buf []byte) (int, netip.AddrPort, error) {
+	n, addr, err := t.udpRecvConn.ReadFromUDPAddrPort(buf)
 	if err != nil {
-		return 0, nil, 0, err
+		return 0, netip.AddrPort{}, err
 	}
 
-	return n, addr.IP, uint16(addr.Port), nil
+	return n, netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()), nil
 }
 
 // receiveSyn reads raw TCP packets and extracts payload from SYN packets.
-// Uses poll to wait on both the raw socket and a shutdown pipe so Close()
-// can unblock the read immediately.
-func (t *SynUDPTransport) receiveSyn(dst []byte) (int, net.IP, uint16, error) {
+// Tries a non-blocking recv first and polls on EAGAIN, together with a
+// shutdown pipe so Close() can unblock the read immediately.
+func (t *SynUDPTransport) receiveSyn(dst []byte) (int, netip.AddrPort, error) {
 	bufPtr := t.bufPool.Get().(*[]byte)
 	buf := *bufPtr
 	defer t.bufPool.Put(bufPtr)
-
-	pollFds := []unix.PollFd{
-		{Fd: int32(t.tcpRecvFd), Events: unix.POLLIN},
-		{Fd: int32(t.shutPipe[0]), Events: unix.POLLIN},
-	}
+	// Read once: Close resets shutPipe[0] to -1 without a lock.
+	shutRd := t.shutPipe[0]
 
 	for {
-		_, err := unix.Poll(pollFds, -1)
+		if t.shut.Load() {
+			return 0, netip.AddrPort{}, ErrConnectionClosed
+		}
+
+		n, srcIP, err := recvfromInet4(t.tcpRecvFd, buf, syscall.MSG_DONTWAIT)
 		if err != nil {
 			if err == syscall.EINTR {
 				continue
 			}
-			if errors.Is(err, syscall.EBADF) {
-				// Race with Close — fd already gone, treat as clean shutdown
-				return 0, nil, 0, ErrConnectionClosed
-			}
-			return 0, nil, 0, fmt.Errorf("poll: %w", err)
-		}
-
-		// Shutdown pipe signaled
-		if pollFds[1].Revents&unix.POLLIN != 0 {
-			return 0, nil, 0, ErrConnectionClosed
-		}
-
-		// No data on raw socket yet (spurious wakeup)
-		if pollFds[0].Revents&unix.POLLIN == 0 {
-			continue
-		}
-
-		n, _, err := syscall.Recvfrom(t.tcpRecvFd, buf, syscall.MSG_DONTWAIT)
-		if err != nil {
-			if err == syscall.EINTR || err == syscall.EAGAIN {
+			if err == syscall.EAGAIN {
+				if _, _, werr := waitReadable(t.tcpRecvFd, -1, shutRd); werr != nil {
+					return 0, netip.AddrPort{}, werr
+				}
 				continue
 			}
-			return 0, nil, 0, fmt.Errorf("recvfrom tcp: %w", err)
+			return 0, netip.AddrPort{}, fmt.Errorf("recvfrom tcp: %w", err)
 		}
 		if n < 40 { // min IP(20) + TCP(20)
 			continue
@@ -516,14 +501,9 @@ func (t *SynUDPTransport) receiveSyn(dst []byte) (int, net.IP, uint16, error) {
 			continue
 		}
 
-		srcIP := net.IP(make([]byte, 4))
-		copy(srcIP, buf[12:16])
-
 		// Filter by peer spoof IP set
 		if len(t.peerSpoofSet) > 0 {
-			var srcKey [4]byte
-			copy(srcKey[:], srcIP.To4())
-			if _, ok := t.peerSpoofSet[srcKey]; !ok {
+			if _, ok := t.peerSpoofSet[srcIP]; !ok {
 				continue
 			}
 		}
@@ -562,7 +542,7 @@ func (t *SynUDPTransport) receiveSyn(dst []byte) (int, net.IP, uint16, error) {
 		}
 
 		copied := copy(dst, tcp[dataOffset:dataOffset+payloadLen])
-		return copied, srcIP, srcPort, nil
+		return copied, netip.AddrPortFrom(netip.AddrFrom4(srcIP), srcPort), nil
 	}
 }
 
@@ -679,9 +659,9 @@ func checksumRFC1071(data []byte) uint16 {
 	return ^uint16(sum)
 }
 
-func (t *SynUDPTransport) sendRaw(fd int, pkt []byte, dest *syscall.SockaddrInet4) error {
+func (t *SynUDPTransport) sendRaw(fd int, pkt []byte, dest netip.Addr) error {
 	for {
-		err := syscall.Sendto(fd, pkt, 0, dest)
+		err := sendtoIP(fd, pkt, dest)
 		if err == syscall.EINTR {
 			continue
 		}
@@ -696,7 +676,7 @@ func (t *SynUDPTransport) sendRaw(fd int, pkt []byte, dest *syscall.SockaddrInet
 // fragment is built in a single sendBufPool buffer (one pool Get/Put for the
 // whole operation) by writing the IP header into fragBuf[:20] and copying
 // the fragment data into fragBuf[20:]. No heap allocations.
-func (t *SynUDPTransport) sendFragmentedInPlace(srcIP, dstIP net.IP, segment []byte, mtu int, proto byte, fd int, dest *syscall.SockaddrInet4) error {
+func (t *SynUDPTransport) sendFragmentedInPlace(srcIP, dstIP net.IP, segment []byte, mtu int, proto byte, fd int, dest netip.Addr) error {
 	const ipHL = 20
 	maxData := ((mtu - ipHL) / 8) * 8
 
@@ -736,6 +716,7 @@ func (t *SynUDPTransport) Close() error {
 	// Signal + close shutdown pipe under pipeMu so any concurrent
 	// SetReadDeadline can't race on the write fd.
 	t.pipeMu.Lock()
+	t.shut.Store(true)
 	if t.shutPipe[1] >= 0 {
 		syscall.Write(t.shutPipe[1], []byte{0})
 		syscall.Close(t.shutPipe[1])
@@ -784,6 +765,7 @@ func (t *SynUDPTransport) SetReadDeadline(deadline time.Time) error {
 	}
 	t.pipeMu.Lock()
 	defer t.pipeMu.Unlock()
+	t.shut.Store(true)
 	if t.shutPipe[1] >= 0 {
 		syscall.Write(t.shutPipe[1], []byte{0})
 	}

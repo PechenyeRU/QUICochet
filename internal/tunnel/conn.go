@@ -136,6 +136,44 @@ type transportPacketConn struct {
 	// otherwise a persistently-failing fd would spin at ~1000 retries/s
 	// with only Debug-level logs (invisible at the production default).
 	recvErrStreak atomic.Uint32
+
+	// srcAddrs caches one *net.UDPAddr per source so ReadFrom does not
+	// allocate on every packet.
+	srcAddrs udpAddrCache
+}
+
+// udpAddrCacheMax bounds udpAddrCache. Sources are unfiltered when
+// peer_spoof_ips is empty, so a flood of random sources must not grow the
+// map without limit.
+const udpAddrCacheMax = 1024
+
+// udpAddrCache maps a source netip.AddrPort to a shared *net.UDPAddr. The
+// returned addresses are read-only: callers must never modify them.
+type udpAddrCache struct {
+	mu sync.RWMutex
+	m  map[netip.AddrPort]*net.UDPAddr
+}
+
+func (c *udpAddrCache) get(ap netip.AddrPort) *net.UDPAddr {
+	c.mu.RLock()
+	addr, ok := c.m[ap]
+	c.mu.RUnlock()
+	if ok {
+		return addr
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if addr, ok := c.m[ap]; ok {
+		return addr
+	}
+	if c.m == nil || len(c.m) >= udpAddrCacheMax {
+		c.m = make(map[netip.AddrPort]*net.UDPAddr, 16)
+	}
+	ip := ap.Addr()
+	addr = &net.UDPAddr{IP: ip.AsSlice(), Port: int(ap.Port()), Zone: ip.Zone()}
+	c.m[ap] = addr
+	return addr
 }
 
 // newClientTransportConn creates a transportPacketConn for client mode
@@ -179,6 +217,9 @@ const (
 // Raw/spoofed sockets can produce sporadic errors (EINTR, stray packets, etc.)
 // that must NOT kill the tunnel. Errors are only propagated after Close().
 //
+// The returned *net.UDPAddr is shared between packets from the same source:
+// callers must not modify it.
+//
 // Note: the realPeer port is NOT learned here. Doing it pre-decrypt let any
 // spoofed UDP packet from the configured peer IP hijack our egress port.
 // MaybeUpdatePeer is called by ObfuscatedConn after a successful AEAD
@@ -186,9 +227,8 @@ const (
 // hijack but is already an open relay (see Q-02).
 func (c *transportPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	for {
-		var srcIP net.IP
-		var srcPort uint16
-		n, srcIP, srcPort, err = c.trans.Receive(p)
+		var src netip.AddrPort
+		n, src, err = c.trans.Receive(p)
 		if err != nil {
 			if c.closed.Load() {
 				return 0, nil, err
@@ -212,7 +252,7 @@ func (c *transportPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err erro
 		}
 
 		c.recvErrStreak.Store(0)
-		return n, &net.UDPAddr{IP: srcIP, Port: int(srcPort)}, nil
+		return n, c.srcAddrs.get(src), nil
 	}
 }
 

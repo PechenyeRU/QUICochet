@@ -238,6 +238,29 @@ func BenchmarkObfuscatorWrite(b *testing.B) {
 	}
 }
 
+// startBenchWriter sends data from oc to addr in a loop. The returned stop
+// function ends the loop and waits for it, so a finished benchmark leaves
+// no sender running into the next one.
+func startBenchWriter(oc *ObfuscatedConn, data []byte, addr net.Addr) (stop func()) {
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			oc.WriteTo(data, addr)
+		}
+	}()
+	return func() {
+		close(done)
+		<-exited
+	}
+}
+
 func BenchmarkObfuscatorRead(b *testing.B) {
 	kp1, _ := crypto.GenerateKeyPair()
 	kp2, _ := crypto.GenerateKeyPair()
@@ -276,11 +299,7 @@ func BenchmarkObfuscatorRead(b *testing.B) {
 
 	// Pre-send packets
 	addr2 := oc2.LocalAddr()
-	go func() {
-		for {
-			oc1.WriteTo(data, addr2)
-		}
-	}()
+	defer startBenchWriter(oc1, data, addr2)()
 
 	buf := make([]byte, 2048)
 	b.ReportAllocs()
@@ -339,11 +358,7 @@ func BenchmarkObfuscatorReadMulti(b *testing.B) {
 	}
 
 	addr2 := oc2.LocalAddr()
-	go func() {
-		for {
-			oc1.WriteTo(data, addr2)
-		}
-	}()
+	defer startBenchWriter(oc1, data, addr2)()
 
 	buf := make([]byte, 2048)
 	b.ReportAllocs()

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -80,7 +81,7 @@ type UDPTransport struct {
 	useSendmsg  bool
 	sendIs6     bool
 	sendFd      int // fd from recvConn, used for sendmsg (NOT owned — recvConn closes it)
-	sendmsg     func(fd int, p, oob []byte, to unix.Sockaddr, flags int) error
+	sendmsg     func(fd int, p, oob []byte, to netip.AddrPort, flags int) error
 	gsoDisabled atomic.Bool
 
 	// Cached values to avoid per-packet conversions
@@ -418,8 +419,7 @@ func (t *UDPTransport) sendIPv4SendmsgGSO(payload []byte, dstIP net.IP, dstPort 
 	}
 	src, idx := t.pool.PickV4(first)
 
-	dest := &unix.SockaddrInet4{Port: int(dstPort)}
-	copy(dest.Addr[:], dstIP4)
+	dest := netip.AddrPortFrom(netip.AddrFrom4([4]byte(dstIP4)), dstPort)
 
 	oobPtr := oobPool4.Get().(*[]byte)
 	defer oobPool4.Put(oobPtr)
@@ -468,7 +468,7 @@ func (t *UDPTransport) sendInet6Sendmsg(payload []byte, dstIP net.IP, dstPort ui
 }
 
 func (t *UDPTransport) sendInet6SendmsgGSO(payload []byte, dstIP net.IP, dstPort uint16, isV6 bool, gsoSize uint16) error {
-	dest := &unix.SockaddrInet6{Port: int(dstPort)}
+	var dest netip.AddrPort
 	var src *[16]byte
 	var pickIdx int
 
@@ -481,7 +481,7 @@ func (t *UDPTransport) sendInet6SendmsgGSO(payload []byte, dstIP net.IP, dstPort
 		if dst16 == nil {
 			return errors.New("invalid IPv6 destination")
 		}
-		copy(dest.Addr[:], dst16)
+		dest = netip.AddrPortFrom(netip.AddrFrom16([16]byte(dst16)), dstPort)
 		if len(t.srcIPv6s) == 0 {
 			return errors.New("no IPv6 source IPs configured")
 		}
@@ -493,9 +493,11 @@ func (t *UDPTransport) sendInet6SendmsgGSO(payload []byte, dstIP net.IP, dstPort
 		}
 		// v4-mapped destination (::ffff:1.2.3.4) so the AF_INET6
 		// socket emits a real v4 packet via the kernel's v4 stack.
-		dest.Addr[10] = 0xff
-		dest.Addr[11] = 0xff
-		copy(dest.Addr[12:], dst4)
+		var mappedDst [16]byte
+		mappedDst[10] = 0xff
+		mappedDst[11] = 0xff
+		copy(mappedDst[12:], dst4)
+		dest = netip.AddrPortFrom(netip.AddrFrom16(mappedDst), dstPort)
 		if len(t.srcIPv4s) == 0 {
 			return errors.New("no IPv4 source IPs configured")
 		}
@@ -571,11 +573,11 @@ func recordSendV6Segments(pool *SrcPool, idx, segments int) {
 	}
 }
 
-func (t *UDPTransport) sendmsgPacket(payload, oob []byte, dest unix.Sockaddr) error {
+func (t *UDPTransport) sendmsgPacket(payload, oob []byte, dest netip.AddrPort) error {
 	if t.sendmsg != nil {
 		return t.sendmsg(t.sendFd, payload, oob, dest, 0)
 	}
-	return unix.Sendmsg(t.sendFd, payload, oob, dest, 0)
+	return sendmsgTo(t.sendFd, payload, oob, dest, 0)
 }
 
 func forEachUDPSegment(payload []byte, gsoSize uint16, send func([]byte) error) error {
@@ -728,11 +730,7 @@ func (t *UDPTransport) sendIPv4(payload []byte, dstIP net.IP, dstPort uint16) er
 	// UDP checksum (with pseudo-header)
 	binary.BigEndian.PutUint16(udp[6:8], udpChecksum(src[:], dstIP4, udp[:udpHL+len(payload)]))
 
-	// Build destination sockaddr
-	var destAddr syscall.SockaddrInet4
-	copy(destAddr.Addr[:], dstIP4)
-
-	err := syscall.Sendto(t.rawFd, buf, 0, &destAddr)
+	err := sendtoIP(t.rawFd, buf, netip.AddrFrom4([4]byte(dstIP4)))
 	sendBufPool.Put(bufPtr)
 
 	if err != nil {
@@ -782,10 +780,7 @@ func (t *UDPTransport) sendIPv6(payload []byte, dstIP net.IP, dstPort uint16) er
 	// UDP checksum with IPv6 pseudo-header
 	binary.BigEndian.PutUint16(buf[6:8], udp6Checksum(src[:], dstIP16, buf[:udpLen]))
 
-	var destAddr syscall.SockaddrInet6
-	copy(destAddr.Addr[:], dstIP16)
-
-	err := syscall.Sendto(t.rawFd6, buf, 0, &destAddr)
+	err := sendtoIP(t.rawFd6, buf, netip.AddrFrom16([16]byte(dstIP16)))
 	sendBufPool.Put(bufPtr)
 
 	if err != nil {
@@ -797,20 +792,22 @@ func (t *UDPTransport) sendIPv6(payload []byte, dstIP net.IP, dstPort uint16) er
 
 // Receive reads a packet directly into buf, avoiding intermediate allocations.
 // Drops packets whose source IP is not in peerSpoofSet (when configured) so
-// off-path injections never reach the AEAD layer.
-func (t *UDPTransport) Receive(buf []byte) (int, net.IP, uint16, error) {
+// off-path injections never reach the AEAD layer. The returned address is
+// unmapped: a v4 source on the dual-stack socket comes back as plain v4.
+func (t *UDPTransport) Receive(buf []byte) (int, netip.AddrPort, error) {
 	for {
 		if t.closed.Load() {
-			return 0, nil, 0, ErrConnectionClosed
+			return 0, netip.AddrPort{}, ErrConnectionClosed
 		}
 
-		n, addr, err := t.recvConn.ReadFromUDP(buf)
+		n, ap, err := t.recvConn.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			return 0, nil, 0, err
+			return 0, netip.AddrPort{}, err
 		}
 
-		if t.acceptSrc(addr.IP) {
-			return n, addr.IP, uint16(addr.Port), nil
+		src := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		if t.acceptSrc(src.Addr()) {
+			return n, src, nil
 		}
 		// Source not in peerSpoofSet — silently drop and keep reading.
 	}
@@ -819,22 +816,19 @@ func (t *UDPTransport) Receive(buf []byte) (int, net.IP, uint16, error) {
 // acceptSrc returns true when src matches the configured peerSpoofSet,
 // or when no set is configured (filter disabled). Kept on the hot path,
 // so it must not allocate.
-func (t *UDPTransport) acceptSrc(src net.IP) bool {
-	if v4 := src.To4(); v4 != nil {
+func (t *UDPTransport) acceptSrc(src netip.Addr) bool {
+	src = src.Unmap()
+	if src.Is4() {
 		if len(t.peerSpoofSet4) == 0 {
 			return true
 		}
-		var key [4]byte
-		copy(key[:], v4)
-		_, ok := t.peerSpoofSet4[key]
+		_, ok := t.peerSpoofSet4[src.As4()]
 		return ok
 	}
 	if len(t.peerSpoofSet6) == 0 {
 		return true
 	}
-	var key [16]byte
-	copy(key[:], src.To16())
-	_, ok := t.peerSpoofSet6[key]
+	_, ok := t.peerSpoofSet6[src.As16()]
 	return ok
 }
 

@@ -164,11 +164,7 @@ func BenchmarkPacketAllocation(b *testing.B) {
 	data := make([]byte, 1200)
 
 	// Pre-fill the receive side
-	go func() {
-		for {
-			oc1.WriteTo(data, addr2)
-		}
-	}()
+	defer startBenchWriter(oc1, data, addr2)()
 
 	buf := make([]byte, 2048)
 	// Warm up

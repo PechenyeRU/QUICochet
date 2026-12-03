@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -191,9 +192,7 @@ func (t *SynUDPTransport) sendSyn6(payload []byte, dstIP net.IP, dstPort uint16)
 
 	binary.BigEndian.PutUint16(tcpSeg[16:18], tcp6ChecksumInPlace(src[:], dst16, tcpSeg))
 
-	dest := &syscall.SockaddrInet6{}
-	copy(dest.Addr[:], dst16)
-	if err := syscall.Sendto(t.synFd6, pkt, 0, dest); err != nil {
+	if err := sendtoIP(t.synFd6, pkt, netip.AddrFrom16([16]byte(dst16))); err != nil {
 		return err
 	}
 	t.pool.RecordSendV6(srcIdx)
@@ -237,9 +236,7 @@ func (t *SynUDPTransport) sendUDP6(payload []byte, dstIP net.IP, dstPort uint16)
 	copy(udp[udpHL:], payload)
 	binary.BigEndian.PutUint16(udp[6:8], udp6Checksum(src[:], dst16, udp))
 
-	dest := &syscall.SockaddrInet6{}
-	copy(dest.Addr[:], dst16)
-	if err := syscall.Sendto(t.udpSendFd6, pkt, 0, dest); err != nil {
+	if err := sendtoIP(t.udpSendFd6, pkt, netip.AddrFrom16([16]byte(dst16))); err != nil {
 		return err
 	}
 	t.pool.RecordSendV6(srcIdx)
@@ -251,69 +248,48 @@ func (t *SynUDPTransport) sendUDP6(payload []byte, dstIP net.IP, dstPort uint16)
 // AF_INET6 raw with a non-IPPROTO_RAW protocol returns just the TCP
 // segment, so the source address must come from the recvfrom
 // sockaddr_in6.
-func (t *SynUDPTransport) receiveSyn6(dst []byte) (int, net.IP, uint16, error) {
+func (t *SynUDPTransport) receiveSyn6(dst []byte) (int, netip.AddrPort, error) {
 	bufPtr := t.bufPool.Get().(*[]byte)
 	buf := *bufPtr
 	defer t.bufPool.Put(bufPtr)
-
-	pollFds := []unix.PollFd{
-		{Fd: int32(t.tcpRecvFd6), Events: unix.POLLIN},
-		{Fd: int32(t.shutPipe[0]), Events: unix.POLLIN},
-	}
+	// Read once: Close resets shutPipe[0] to -1 without a lock.
+	shutRd := t.shutPipe[0]
 
 	for {
-		_, err := unix.Poll(pollFds, -1)
+		if t.shut.Load() {
+			return 0, netip.AddrPort{}, ErrConnectionClosed
+		}
+
+		n, srcIP, err := recvfromInet6(t.tcpRecvFd6, buf, syscall.MSG_DONTWAIT)
 		if err != nil {
 			if err == syscall.EINTR {
 				continue
 			}
-			if errors.Is(err, syscall.EBADF) {
-				return 0, nil, 0, ErrConnectionClosed
-			}
-			return 0, nil, 0, fmt.Errorf("poll v6: %w", err)
-		}
-
-		if pollFds[1].Revents&unix.POLLIN != 0 {
-			return 0, nil, 0, ErrConnectionClosed
-		}
-
-		if pollFds[0].Revents&unix.POLLIN == 0 {
-			continue
-		}
-
-		n, from, err := syscall.Recvfrom(t.tcpRecvFd6, buf, syscall.MSG_DONTWAIT)
-		if err != nil {
-			if err == syscall.EINTR || err == syscall.EAGAIN {
+			if err == syscall.EAGAIN {
+				if _, _, werr := waitReadable(-1, t.tcpRecvFd6, shutRd); werr != nil {
+					return 0, netip.AddrPort{}, werr
+				}
 				continue
 			}
-			return 0, nil, 0, fmt.Errorf("recvfrom v6 tcp: %w", err)
+			return 0, netip.AddrPort{}, fmt.Errorf("recvfrom v6 tcp: %w", err)
 		}
 		if n < 20 { // min TCP header
 			continue
 		}
-
-		// Source address from sockaddr_in6.
-		sa6, ok := from.(*syscall.SockaddrInet6)
-		if !ok {
-			continue
-		}
-		srcIP := net.IP(make([]byte, 16))
-		copy(srcIP, sa6.Addr[:])
 
 		// Reject v4-mapped-in-v6 sources reaching this socket.
 		// The recv socket is AF_INET6 single-stack (IPV6_V6ONLY=1
 		// kernel default for raw sockets), so this should not
 		// happen — but defensive in case the kernel default
 		// changes underfoot.
-		if srcIP.To4() != nil {
+		src := netip.AddrFrom16(srcIP)
+		if src.Is4In6() {
 			continue
 		}
 
 		// Filter by peer spoof IP set.
 		if len(t.peerSpoofSet6) > 0 {
-			var srcKey [16]byte
-			copy(srcKey[:], srcIP.To16())
-			if _, ok := t.peerSpoofSet6[srcKey]; !ok {
+			if _, ok := t.peerSpoofSet6[srcIP]; !ok {
 				continue
 			}
 		}
@@ -343,6 +319,6 @@ func (t *SynUDPTransport) receiveSyn6(dst []byte) (int, net.IP, uint16, error) {
 		}
 
 		copied := copy(dst, tcp[dataOffset:dataOffset+payloadLen])
-		return copied, srcIP, srcPort, nil
+		return copied, netip.AddrPortFrom(src, srcPort), nil
 	}
 }

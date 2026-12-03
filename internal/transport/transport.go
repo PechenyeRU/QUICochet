@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/netip"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -27,8 +28,10 @@ type Transport interface {
 	// Send sends a packet with spoofed source IP
 	Send(payload []byte, dstIP net.IP, dstPort uint16) error
 
-	// Receive receives a packet into buf, returns bytes written, source IP and port
-	Receive(buf []byte) (n int, srcIP net.IP, srcPort uint16, err error)
+	// Receive receives a packet into buf, returns bytes written and the
+	// source IP and port. An IPv4 source is returned unmapped. For ICMP
+	// the port is the ICMP ID.
+	Receive(buf []byte) (n int, src netip.AddrPort, err error)
 
 	// Close closes the transport
 	Close() error

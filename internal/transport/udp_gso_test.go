@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -13,7 +14,7 @@ import (
 type udpSendmsgCall struct {
 	payload []byte
 	oob     []byte
-	dest    unix.Sockaddr
+	dest    netip.AddrPort
 }
 
 func makeGSOTestPayload(segmentSize, segments, finalSize int) []byte {
@@ -43,7 +44,7 @@ func gsoTestTransport(sendIs6, nativeV6 bool, calls *[]udpSendmsgCall) *UDPTrans
 		},
 	}
 	t.pool = NewSrcPool(t.srcIPv4s, t.srcIPv6s, SrcPoolConfig{})
-	t.sendmsg = func(_ int, p, oob []byte, to unix.Sockaddr, _ int) error {
+	t.sendmsg = func(_ int, p, oob []byte, to netip.AddrPort, _ int) error {
 		call := udpSendmsgCall{
 			payload: append([]byte(nil), p...),
 			oob:     append([]byte(nil), oob...),
@@ -130,15 +131,15 @@ func TestUDPGSOControlMessages(t *testing.T) {
 			}
 
 			if tc.sendIs6 {
-				if _, ok := calls[0].dest.(*unix.SockaddrInet6); !ok {
-					t.Fatalf("destination type = %T, want *unix.SockaddrInet6", calls[0].dest)
+				if calls[0].dest.Addr().Is4() || calls[0].dest.Port() != 443 {
+					t.Fatalf("destination = %v, want an AF_INET6 destination on port 443", calls[0].dest)
 				}
 				if messages[0].Header.Level != unix.IPPROTO_IPV6 || messages[0].Header.Type != unix.IPV6_PKTINFO {
 					t.Fatalf("first cmsg = level %d type %d, want IPV6_PKTINFO", messages[0].Header.Level, messages[0].Header.Type)
 				}
 			} else {
-				if _, ok := calls[0].dest.(*unix.SockaddrInet4); !ok {
-					t.Fatalf("destination type = %T, want *unix.SockaddrInet4", calls[0].dest)
+				if !calls[0].dest.Addr().Is4() || calls[0].dest.Port() != 443 {
+					t.Fatalf("destination = %v, want an AF_INET destination on port 443", calls[0].dest)
 				}
 				if messages[0].Header.Level != unix.SOL_IP || messages[0].Header.Type != unix.IP_PKTINFO {
 					t.Fatalf("first cmsg = level %d type %d, want IP_PKTINFO", messages[0].Header.Level, messages[0].Header.Type)
@@ -171,7 +172,7 @@ func TestUDPGSOErrorFallbackKeepsSourceAndShortFinalSegment(t *testing.T) {
 	var calls []udpSendmsgCall
 	transport := gsoTestTransport(false, false, &calls)
 	failNext := true
-	transport.sendmsg = func(_ int, p, oob []byte, to unix.Sockaddr, _ int) error {
+	transport.sendmsg = func(_ int, p, oob []byte, to netip.AddrPort, _ int) error {
 		calls = append(calls, udpSendmsgCall{
 			payload: append([]byte(nil), p...),
 			oob:     append([]byte(nil), oob...),
@@ -254,7 +255,7 @@ func TestUDPGSOIPv6ErrorFallback(t *testing.T) {
 	var calls []udpSendmsgCall
 	transport := gsoTestTransport(true, true, &calls)
 	failNext := true
-	transport.sendmsg = func(_ int, p, oob []byte, to unix.Sockaddr, _ int) error {
+	transport.sendmsg = func(_ int, p, oob []byte, to netip.AddrPort, _ int) error {
 		calls = append(calls, udpSendmsgCall{
 			payload: append([]byte(nil), p...),
 			oob:     append([]byte(nil), oob...),
@@ -308,7 +309,7 @@ func TestUDPGSODisabledWithoutSendmsg(t *testing.T) {
 func TestUDPGSOPropagatesNonGSOError(t *testing.T) {
 	var calls []udpSendmsgCall
 	transport := gsoTestTransport(false, false, &calls)
-	transport.sendmsg = func(_ int, _, _ []byte, _ unix.Sockaddr, _ int) error {
+	transport.sendmsg = func(_ int, _, _ []byte, _ netip.AddrPort, _ int) error {
 		return unix.EAGAIN
 	}
 	_, _, err := transport.WriteMsgUDP(makeGSOTestPayload(1200, 2, 300), makeGSOTestOOB(1200), &net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 443})
@@ -323,7 +324,7 @@ func TestUDPGSOPropagatesNonGSOError(t *testing.T) {
 func TestUDPGSOEINVALSinglePacketKeepsEnabled(t *testing.T) {
 	var calls []udpSendmsgCall
 	transport := gsoTestTransport(false, false, &calls)
-	transport.sendmsg = func(_ int, _, _ []byte, _ unix.Sockaddr, _ int) error {
+	transport.sendmsg = func(_ int, _, _ []byte, _ netip.AddrPort, _ int) error {
 		return unix.EINVAL
 	}
 
@@ -351,7 +352,7 @@ func TestUDPGSOFailedFallbackKeepsEnabled(t *testing.T) {
 			var calls []udpSendmsgCall
 			transport := gsoTestTransport(tc.sendIs6, tc.nativeV6, &calls)
 			sendCalls := 0
-			transport.sendmsg = func(_ int, _, _ []byte, _ unix.Sockaddr, _ int) error {
+			transport.sendmsg = func(_ int, _, _ []byte, _ netip.AddrPort, _ int) error {
 				sendCalls++
 				if sendCalls == 1 {
 					return unix.EINVAL
@@ -385,7 +386,7 @@ func BenchmarkUDPTransportSendGSO(b *testing.B) {
 	payload := makeGSOTestPayload(segmentSize, segments, segmentSize)
 	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 443}
 	transport := gsoTestTransport(false, false, new([]udpSendmsgCall))
-	transport.sendmsg = func(_ int, _, _ []byte, _ unix.Sockaddr, _ int) error { return nil }
+	transport.sendmsg = func(_ int, _, _ []byte, _ netip.AddrPort, _ int) error { return nil }
 
 	b.ReportAllocs()
 	b.Run("single", func(b *testing.B) {
