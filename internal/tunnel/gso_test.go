@@ -240,7 +240,9 @@ func TestObfuscatedConnGSOUsesDedicatedBufferPool(t *testing.T) {
 	if !ok {
 		t.Fatalf("GSO pool element type = %T, want *[]byte", gsoValue)
 	}
-	if cap(*gsoPtr) < wireLen {
+	// sync.Pool may drop a Put item (the race detector does so on purpose),
+	// so a fresh empty buffer is accepted; a reused one must fit the batch.
+	if c := cap(*gsoPtr); c != 0 && c < wireLen {
 		t.Fatalf("GSO buffer capacity = %d, want at least %d", cap(*gsoPtr), wireLen)
 	}
 	conn.gsoBufPool.Put(gsoPtr)
