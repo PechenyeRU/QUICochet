@@ -6,21 +6,23 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/pechenyeru/quiccochet/internal/config"
+	"github.com/pechenyeru/quiccochet/internal/socks"
 )
 
 type fakeDirectReader struct {
-	source  *net.UDPAddr
+	source  netip.AddrPort
 	packets [][]byte
 	reads   int
 	repeat  int
 }
 
-func (r *fakeDirectReader) ReadFromUDP(dst []byte) (int, *net.UDPAddr, error) {
+func (r *fakeDirectReader) ReadFromUDPAddrPort(dst []byte) (int, netip.AddrPort, error) {
 	var packet []byte
 	if r.reads < len(r.packets) {
 		packet = r.packets[r.reads]
@@ -29,7 +31,7 @@ func (r *fakeDirectReader) ReadFromUDP(dst []byte) (int, *net.UDPAddr, error) {
 		r.repeat--
 		packet = r.packets[len(r.packets)-1]
 	} else {
-		return 0, nil, io.EOF
+		return 0, netip.AddrPort{}, io.EOF
 	}
 	return copy(dst, packet), r.source, nil
 }
@@ -129,18 +131,19 @@ func TestReceiveDirectDatagramsIntegrity(t *testing.T) {
 	ipv6 := net.ParseIP("2001:4860:4860::8888")
 	tests := []struct {
 		name     string
-		sourceIP net.IP
+		sourceIP string
 		wireIP   net.IP
 		addrType byte
 	}{
-		{name: "IPv4", sourceIP: net.IPv4(8, 8, 8, 8), wireIP: net.IPv4(8, 8, 8, 8).To4(), addrType: 1},
-		{name: "IPv6", sourceIP: ipv6, wireIP: ipv6.To16(), addrType: 4},
+		{name: "IPv4", sourceIP: "8.8.8.8", wireIP: net.IPv4(8, 8, 8, 8).To4(), addrType: 1},
+		{name: "IPv6", sourceIP: "2001:4860:4860::8888", wireIP: ipv6.To16(), addrType: 4},
+		{name: "IPv4-mapped", sourceIP: "::ffff:8.8.8.8", wireIP: net.IPv4(8, 8, 8, 8).To4(), addrType: 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			payload := []byte("response payload")
 			reader := &fakeDirectReader{
-				source:  &net.UDPAddr{IP: test.sourceIP, Port: 53},
+				source:  netip.AddrPortFrom(netip.MustParseAddr(test.sourceIP), 53),
 				packets: [][]byte{payload},
 			}
 			sender := &recordingDatagramSender{}
@@ -165,9 +168,37 @@ func TestReceiveDirectDatagramsIntegrity(t *testing.T) {
 	}
 }
 
+func TestReceiveDirectDatagramsHeaderMatchesBuildAddress(t *testing.T) {
+	for _, source := range []string{"8.8.8.8", "2001:4860:4860::8888", "::ffff:8.8.8.8"} {
+		t.Run(source, func(t *testing.T) {
+			payload := []byte("payload")
+			reader := &fakeDirectReader{
+				source:  netip.AddrPortFrom(netip.MustParseAddr(source), 5353),
+				packets: [][]byte{payload},
+			}
+			sender := &recordingDatagramSender{}
+			server := newDatagramRelayTestServer()
+			route := &datagramRoute{}
+			routes := map[uint32]*datagramRoute{5: route}
+			server.udpRoutes.Add(1)
+
+			server.receiveDirectDatagrams(sender, route, reader, []byte{0, 0, 0, 5}, 5, routes, &sync.Mutex{}, "")
+
+			if len(sender.packets) != 1 {
+				t.Fatalf("sent datagrams = %d, want 1", len(sender.packets))
+			}
+			want := append([]byte{0, 0, 0, 5}, socks.BuildAddress(netip.MustParseAddr(source).String(), 5353)...)
+			want = append(want, payload...)
+			if !bytes.Equal(sender.packets[0], want) {
+				t.Fatalf("reply = %v, want %v", sender.packets[0], want)
+			}
+		})
+	}
+}
+
 func TestReceiveDirectDatagramsQueueFullPreservesBuffer(t *testing.T) {
 	reader := &fakeDirectReader{
-		source:  &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53},
+		source:  netip.MustParseAddrPort("8.8.8.8:53"),
 		packets: [][]byte{[]byte("first"), []byte("second")},
 	}
 	entered := make(chan struct{})
@@ -268,7 +299,7 @@ func BenchmarkHandleDatagramsIPv4Literal(b *testing.B) {
 func BenchmarkReceiveDirectDatagramsIPv4Literal(b *testing.B) {
 	payload := bytes.Repeat([]byte{0x5a}, 1200)
 	reader := &fakeDirectReader{
-		source:  &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53},
+		source:  netip.MustParseAddrPort("8.8.8.8:53"),
 		packets: [][]byte{payload},
 		repeat:  b.N - 1,
 	}

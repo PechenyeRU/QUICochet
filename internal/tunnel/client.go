@@ -833,16 +833,22 @@ func (c *Client) handleUDP(target string, tcpConn net.Conn, udpConn *net.UDPConn
 		// a stable external endpoint (Discord/WhatsApp video). Hashing
 		// by assocID gives a deterministic, stable mapping of UDP flows
 		// to pool connections without needing per-assoc state.
+		// SendDatagram can block on a full QUIC queue. Pick the session
+		// under the lock and send after releasing it: a waiting writer
+		// would otherwise block every new RLock, including new streams.
+		var sess *quic.Conn
+		var idx uint32
 		c.mu.RLock()
 		if poolN := uint32(len(c.conns)); poolN > 0 {
-			idx := assocID % poolN
-			sess := c.conns[idx]
+			idx = assocID % poolN
+			sess = c.conns[idx]
 			if sess == nil || sess.Context().Err() != nil {
 				// Pinned conn is dead — fall back to a linear scan for
 				// the first live conn so the flow stays alive instead
 				// of blackholing until reconnect. Reorder will be
 				// reintroduced briefly until the pool heals; that's
 				// strictly preferable to a frozen call.
+				sess = nil
 				for i := range poolN {
 					alt := c.conns[(idx+i)%poolN]
 					if alt != nil && alt.Context().Err() == nil {
@@ -851,17 +857,17 @@ func (c *Client) handleUDP(target string, tcpConn net.Conn, udpConn *net.UDPConn
 					}
 				}
 			}
-			if sess != nil && sess.Context().Err() == nil {
-				if err := sess.SendDatagram(pkt); err != nil {
-					slog.Debug("udp: datagram send failed", "component", "socks5", "assoc_id", assocID, "conn", idx, "size", pktSize, "error", err)
-				} else {
-					c.bytesSent.Add(uint64(n))
-				}
-			} else {
-				slog.Debug("udp: no live conn, dropping", "component", "socks5", "assoc_id", assocID)
-			}
 		}
 		c.mu.RUnlock()
+		if sess != nil {
+			if err := sess.SendDatagram(pkt); err != nil {
+				slog.Debug("udp: datagram send failed", "component", "socks5", "assoc_id", assocID, "conn", idx, "size", pktSize, "error", err)
+			} else {
+				c.bytesSent.Add(uint64(n))
+			}
+		} else {
+			slog.Debug("udp: no live conn, dropping", "component", "socks5", "assoc_id", assocID)
+		}
 		putPkt()
 	}
 }

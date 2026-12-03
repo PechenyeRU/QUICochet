@@ -61,7 +61,7 @@ type datagramSender interface {
 }
 
 type directDatagramReader interface {
-	ReadFromUDP([]byte) (int, *net.UDPAddr, error)
+	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
 }
 
 // Server is the tunnel server
@@ -594,13 +594,27 @@ func (s *Server) handleSession(sess *quic.Conn) {
 }
 
 const (
-	datagramDNSCacheTTL        = 30 * time.Second
-	datagramDNSCacheMaxEntries = 64
+	datagramDNSPositiveTTL     = 60 * time.Second
+	datagramDNSNegativeTTL     = 10 * time.Second
+	datagramDNSCacheMaxEntries = 4096
+	datagramRecvBufferSize     = 2 << 20
 )
 
-type datagramDNSCacheEntry struct {
-	ip        net.IP
-	expiresAt time.Time
+// datagramDNSEntry is a cached resolve verdict for one hostname: the IP
+// that passed targetBlocked, or the lookup error, or the block reason.
+// Failures and blocked names are cached so a bad name cannot stall the
+// session loop for the lookup timeout on every datagram.
+type datagramDNSEntry struct {
+	addr    netip.Addr
+	err     error
+	reason  string // non-empty when targetBlocked rejected addr
+	expires time.Time
+}
+
+// datagramDNSCache is owned by the single handleDatagrams goroutine of one
+// session, so it needs no lock.
+type datagramDNSCache struct {
+	entries map[string]datagramDNSEntry
 }
 
 // datagramRoute is the per-assoc UDP relay state. A single unconnected
@@ -626,56 +640,10 @@ type datagramRoute struct {
 	proxyConn    *socks.UDPProxyClient // single outbound-proxy ASSOCIATE shared across targets
 	lastActivity atomic.Int64          // unix nanos; monotonic-ish, only compared with itself
 	closed       atomic.Bool
-
-	dnsMu    sync.Mutex
-	dnsCache map[string]datagramDNSCacheEntry
 }
 
 func (r *datagramRoute) touch() {
 	r.lastActivity.Store(time.Now().UnixNano())
-}
-
-func (r *datagramRoute) cachedDNS(host string, now time.Time) (net.IP, bool) {
-	r.dnsMu.Lock()
-	defer r.dnsMu.Unlock()
-	entry, ok := r.dnsCache[host]
-	if !ok {
-		return nil, false
-	}
-	if !now.Before(entry.expiresAt) {
-		delete(r.dnsCache, host)
-		return nil, false
-	}
-	return entry.ip, true
-}
-
-func (r *datagramRoute) storeDNS(host string, ip net.IP, expiresAt time.Time) {
-	r.dnsMu.Lock()
-	defer r.dnsMu.Unlock()
-	if r.closed.Load() {
-		return
-	}
-	if r.dnsCache == nil {
-		r.dnsCache = make(map[string]datagramDNSCacheEntry)
-	}
-	now := time.Now()
-	for cachedHost, entry := range r.dnsCache {
-		if !now.Before(entry.expiresAt) {
-			delete(r.dnsCache, cachedHost)
-		}
-	}
-	if _, exists := r.dnsCache[host]; !exists && len(r.dnsCache) >= datagramDNSCacheMaxEntries {
-		var oldestHost string
-		var oldestExpiry time.Time
-		for cachedHost, entry := range r.dnsCache {
-			if oldestHost == "" || entry.expiresAt.Before(oldestExpiry) {
-				oldestHost = cachedHost
-				oldestExpiry = entry.expiresAt
-			}
-		}
-		delete(r.dnsCache, oldestHost)
-	}
-	r.dnsCache[host] = datagramDNSCacheEntry{ip: ip, expiresAt: expiresAt}
 }
 
 // shutdown closes the underlying connection(s) exactly once. Returns
@@ -686,9 +654,6 @@ func (r *datagramRoute) shutdown() bool {
 	if !r.closed.CompareAndSwap(false, true) {
 		return false
 	}
-	r.dnsMu.Lock()
-	clear(r.dnsCache)
-	r.dnsMu.Unlock()
 	if r.directConn != nil {
 		_ = r.directConn.Close()
 	}
@@ -698,12 +663,7 @@ func (r *datagramRoute) shutdown() bool {
 	return true
 }
 
-func (s *Server) resolveDatagramHost(route *datagramRoute, host string) (net.IP, error) {
-	if route != nil {
-		if ip, ok := route.cachedDNS(host, time.Now()); ok {
-			return ip, nil
-		}
-	}
+func (s *Server) lookupDatagramHost(host string) (netip.Addr, error) {
 	resolver := s.lookupIPAddr
 	if resolver == nil {
 		resolver = net.DefaultResolver.LookupIPAddr
@@ -712,29 +672,67 @@ func (s *Server) resolveDatagramHost(route *datagramRoute, host string) (net.IP,
 	ips, err := resolver(lookupCtx, host)
 	lookupCancel()
 	if err != nil {
-		return nil, err
+		return netip.Addr{}, err
 	}
-	if len(ips) == 0 || ips[0].IP == nil {
-		return nil, errors.New("dns lookup returned no addresses")
+	if len(ips) == 0 {
+		return netip.Addr{}, errors.New("dns lookup returned no addresses")
 	}
-	ip := ips[0].IP
-	if route != nil {
-		route.storeDNS(host, ip, time.Now().Add(datagramDNSCacheTTL))
+	addr, ok := netip.AddrFromSlice(ips[0].IP)
+	if !ok {
+		return netip.Addr{}, errors.New("dns lookup returned no addresses")
 	}
-	return ip, nil
+	return addr.Unmap(), nil
 }
 
-func (s *Server) checkDatagramTarget(route *datagramRoute, host string) (string, bool, string, error) {
-	resolvedHost := host
-	if !s.config.OutboundProxy.Enabled && net.ParseIP(host) == nil {
-		ip, err := s.resolveDatagramHost(route, host)
-		if err != nil {
-			return "", false, "", err
-		}
-		resolvedHost = ip.String()
+// datagramTarget is the verdict for one datagram destination. fresh is
+// false when it came from the DNS cache, so callers log a rejection once
+// per cache fill and not once per datagram.
+type datagramTarget struct {
+	addr    netip.Addr // zero in outbound-proxy mode, where the proxy resolves
+	blocked bool
+	reason  string
+	err     error
+	fresh   bool
+}
+
+// checkDatagramTarget resolves host (direct mode only) and applies
+// targetBlocked to the resolved IP. The cached IP is the one that passed
+// targetBlocked, so the DNS-rebinding protection holds for the TTL.
+func (s *Server) checkDatagramTarget(cache *datagramDNSCache, host string) datagramTarget {
+	if s.config.OutboundProxy.Enabled {
+		blocked, reason := s.targetBlocked(host, "")
+		return datagramTarget{blocked: blocked, reason: reason, fresh: true}
 	}
-	blocked, reason := s.targetBlocked(host, resolvedHost)
-	return resolvedHost, blocked, reason, nil
+	if addr, err := netip.ParseAddr(host); err == nil {
+		blocked, reason := s.targetBlocked(host, host)
+		return datagramTarget{addr: addr.WithZone(""), blocked: blocked, reason: reason, fresh: true}
+	}
+
+	now := time.Now()
+	if e, ok := cache.entries[host]; ok {
+		if now.Before(e.expires) {
+			return datagramTarget{addr: e.addr, blocked: e.reason != "", reason: e.reason, err: e.err}
+		}
+		delete(cache.entries, host)
+	}
+
+	e := datagramDNSEntry{}
+	addr, err := s.lookupDatagramHost(host)
+	if err != nil {
+		e.err = err
+		e.expires = now.Add(datagramDNSNegativeTTL)
+	} else if blocked, reason := s.targetBlocked(host, addr.String()); blocked {
+		e.reason = reason
+		e.expires = now.Add(datagramDNSNegativeTTL)
+	} else {
+		e.addr = addr
+		e.expires = now.Add(datagramDNSPositiveTTL)
+	}
+	if cache.entries == nil || len(cache.entries) >= datagramDNSCacheMaxEntries {
+		cache.entries = make(map[string]datagramDNSEntry)
+	}
+	cache.entries[host] = e
+	return datagramTarget{addr: e.addr, blocked: e.reason != "", reason: e.reason, err: e.err, fresh: true}
 }
 
 // handleDatagrams relays UDP traffic between client and targets via QUIC datagrams.
@@ -752,6 +750,7 @@ func datagramTargetAddr(host string, port uint16) string {
 func (s *Server) handleDatagrams(sess datagramSession, peerName string) {
 	routes := make(map[uint32]*datagramRoute)
 	var mu sync.Mutex
+	var dnsCache datagramDNSCache
 	remote := sess.RemoteAddr()
 	pc := s.peerCountersByName(peerName)
 	slog.Debug("datagrams: enter", "component", "udp", "remote", remote, "peer", peerName)
@@ -801,13 +800,17 @@ func (s *Server) handleDatagrams(sess datagramSession, peerName string) {
 		mu.Unlock()
 
 		// For outbound proxy mode, skip resolve — the proxy handles DNS.
-		resolvedHost, blocked, reason, err := s.checkDatagramTarget(route, host)
-		if err != nil {
-			slog.Warn("dns lookup failed", "component", "udp", "target", datagramTargetAddr(host, port), "error", err)
+		target := s.checkDatagramTarget(&dnsCache, host)
+		if target.err != nil {
+			if target.fresh {
+				slog.Warn("dns lookup failed", "component", "udp", "target", datagramTargetAddr(host, port), "error", target.err)
+			}
 			continue
 		}
-		if blocked {
-			slog.Warn("blocked udp target", "component", "udp", "target", datagramTargetAddr(host, port), "reason", reason)
+		if target.blocked {
+			if target.fresh {
+				slog.Warn("blocked udp target", "component", "udp", "target", datagramTargetAddr(host, port), "reason", target.reason)
+			}
 			continue
 		}
 
@@ -846,12 +849,12 @@ func (s *Server) handleDatagrams(sess datagramSession, peerName string) {
 					slog.Error("assoc listen failed", "component", "udp", "assoc_id", assocID, "error", err)
 					continue
 				}
+				// SendDatagram can block the reader goroutine; a default
+				// 208 KB queue then drops replies in the kernel.
+				socks.SetUDPRecvBuffer(conn, datagramRecvBufferSize)
 				newRoute = &datagramRoute{}
 				newRoute.directConn = conn
 				newRoute.touch()
-				if net.ParseIP(host) == nil {
-					newRoute.storeDNS(host, net.ParseIP(resolvedHost), time.Now().Add(datagramDNSCacheTTL))
-				}
 			}
 
 			// CAS-install: re-acquire lock and check again. If another
@@ -911,11 +914,8 @@ func (s *Server) handleDatagrams(sess datagramSession, peerName string) {
 		route.touch()
 		if route.proxyConn != nil {
 			_ = route.proxyConn.SendTo(payload, host, port)
-		} else if route.directConn != nil {
-			if targetIP, err := netip.ParseAddr(resolvedHost); err == nil {
-				target := netip.AddrPortFrom(targetIP, port)
-				_, _ = route.directConn.WriteToUDPAddrPort(payload, target)
-			}
+		} else if route.directConn != nil && target.addr.IsValid() {
+			_, _ = route.directConn.WriteToUDPAddrPort(payload, netip.AddrPortFrom(target.addr, port))
 		}
 		s.bytesReceived.Add(uint64(len(payload)))
 		if pc != nil && len(payload) > 0 {
@@ -1069,7 +1069,7 @@ func (s *Server) receiveDirectDatagrams(sess datagramSender, route *datagramRout
 	buf := *bufPtr
 
 	for {
-		n, srcAddr, err := conn.ReadFromUDP(buf[maxDirectDatagramHeader : maxDirectDatagramHeader+udpRouteRecvPayloadSize])
+		n, srcAddr, err := conn.ReadFromUDPAddrPort(buf[maxDirectDatagramHeader : maxDirectDatagramHeader+udpRouteRecvPayloadSize])
 		if err != nil {
 			mu.Lock()
 			delete(routes, assocID)
@@ -1088,7 +1088,8 @@ func (s *Server) receiveDirectDatagrams(sess datagramSender, route *datagramRout
 		// Drop unsolicited bytes from never-legitimate source ranges
 		// (cone-NAT inbound guard). Counter is exposed via admin so
 		// operators can spot a probe wave without grepping logs.
-		if blocked, reason := s.inboundFilter(srcAddr.IP); blocked {
+		src16 := srcAddr.Addr().As16()
+		if blocked, reason := s.inboundFilter(net.IP(src16[:])); blocked {
 			drops := s.udpInboundDrops.Add(1)
 			if pc != nil {
 				pc.udpInboundDrops.Add(1)
@@ -1103,11 +1104,7 @@ func (s *Server) receiveDirectDatagrams(sess datagramSender, route *datagramRout
 
 		// Tag replies with the actual source to preserve the cone-NAT
 		// endpoint learned during connectivity checks.
-		srcIP, ok := netip.AddrFromSlice(srcAddr.IP)
-		if !ok {
-			continue
-		}
-		srcIP = srcIP.Unmap()
+		srcIP := srcAddr.Addr().Unmap()
 		addrLen := 19
 		if srcIP.Is4() {
 			addrLen = 7
@@ -1115,7 +1112,7 @@ func (s *Server) receiveDirectDatagrams(sess datagramSender, route *datagramRout
 		headerLen := 4 + addrLen
 		reply := buf[maxDirectDatagramHeader-headerLen : maxDirectDatagramHeader+n]
 		copy(reply[:4], assocIDBytes)
-		marshalDatagramIP(reply[4:headerLen], srcIP, uint16(srcAddr.Port))
+		marshalDatagramIP(reply[4:headerLen], srcIP, srcAddr.Port())
 
 		_ = sess.SendDatagram(reply)
 		s.bytesSent.Add(uint64(n))
@@ -1157,8 +1154,9 @@ func (s *Server) receiveProxyDatagrams(sess datagramSender, route *datagramRoute
 		// is the v4/v6 ATYP, where the upstream proxy has already
 		// resolved the peer endpoint.
 		parsedSrc, parseErr := netip.ParseAddr(srcHost)
-		if srcIP := net.ParseIP(srcHost); srcIP != nil {
-			if blocked, reason := s.inboundFilter(srcIP); blocked {
+		if parseErr == nil {
+			src16 := parsedSrc.As16()
+			if blocked, reason := s.inboundFilter(net.IP(src16[:])); blocked {
 				drops := s.udpInboundDrops.Add(1)
 				if pc != nil {
 					pc.udpInboundDrops.Add(1)

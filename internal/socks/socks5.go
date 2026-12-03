@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // SOCKS5 constants
@@ -209,6 +211,8 @@ func (s *Server) handleConnection(conn net.Conn) {
 			conn.Close()
 			return
 		}
+
+		SetUDPRecvBuffer(udpConn, udpRelayRecvBuffer)
 
 		if _, err := ParseUDPAssociateTarget(target); err != nil {
 			_ = udpConn.Close()
@@ -471,4 +475,25 @@ func BuildAddress(host string, port uint16) []byte {
 	}
 
 	return data
+}
+
+// udpRelayRecvBuffer sizes the relay socket queue. The relay loop can block
+// on a full QUIC datagram queue, and the default 208 KB queue then drops
+// packets in the kernel.
+const udpRelayRecvBuffer = 2 << 20
+
+// SetUDPRecvBuffer raises the receive buffer of conn to size bytes, or to the
+// largest value the kernel grants. A failure leaves the default buffer.
+func SetUDPRecvBuffer(conn *net.UDPConn, size int) {
+	rc, err := conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	// Set the option directly: transport.SetSocketBufferSmart logs every
+	// call, which floods the log with one line per UDP association.
+	_ = rc.Control(func(fd uintptr) {
+		if unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, size) != nil {
+			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, size)
+		}
+	})
 }

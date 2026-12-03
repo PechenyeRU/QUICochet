@@ -2,9 +2,11 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -393,16 +395,10 @@ func newDatagramDNSTestServer(blockPrivate bool, lookup func(context.Context, st
 	}
 }
 
-func checkTestDatagramTarget(t *testing.T, s *Server, route *datagramRoute, host string) (string, bool) {
-	t.Helper()
-	resolved, blocked, reason, err := s.checkDatagramTarget(route, host)
-	if err != nil {
-		t.Fatalf("checkDatagramTarget(%q): %v", host, err)
-	}
-	if blocked && reason == "" {
-		t.Fatalf("checkDatagramTarget(%q) blocked without a reason", host)
-	}
-	return resolved, blocked
+func expireDatagramDNS(cache *datagramDNSCache, host string) {
+	e := cache.entries[host]
+	e.expires = time.Now().Add(-time.Second)
+	cache.entries[host] = e
 }
 
 func TestDatagramDNSCacheHitAndMiss(t *testing.T) {
@@ -411,29 +407,31 @@ func TestDatagramDNSCacheHitAndMiss(t *testing.T) {
 		lookups++
 		return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
 	})
-	route := &datagramRoute{}
+	var cache datagramDNSCache
 
-	for range 2 {
-		resolved, blocked := checkTestDatagramTarget(t, s, route, "one.example")
-		if blocked || resolved != "8.8.8.8" {
-			t.Fatalf("target = %q, blocked = %v", resolved, blocked)
+	for i := range 2 {
+		got := s.checkDatagramTarget(&cache, "one.example")
+		if got.err != nil || got.blocked || got.addr != netip.MustParseAddr("8.8.8.8") {
+			t.Fatalf("target = %+v", got)
+		}
+		if got.fresh != (i == 0) {
+			t.Fatalf("fresh = %v on lookup %d", got.fresh, i)
 		}
 	}
 	if lookups != 1 {
 		t.Fatalf("lookups after cache hit = %d, want 1", lookups)
 	}
-
-	checkTestDatagramTarget(t, s, route, "two.example")
+	s.checkDatagramTarget(&cache, "two.example")
 	if lookups != 2 {
 		t.Fatalf("lookups after hostname miss = %d, want 2", lookups)
 	}
-	checkTestDatagramTarget(t, s, &datagramRoute{}, "one.example")
+	s.checkDatagramTarget(&datagramDNSCache{}, "one.example")
 	if lookups != 3 {
-		t.Fatalf("lookups after route miss = %d, want 3", lookups)
+		t.Fatalf("lookups with a new session cache = %d, want 3", lookups)
 	}
 }
 
-func TestDatagramDNSCacheRefreshUsesChangedAnswer(t *testing.T) {
+func TestDatagramDNSCacheExpiryUsesChangedAnswer(t *testing.T) {
 	lookups := 0
 	s := newDatagramDNSTestServer(true, func(_ context.Context, host string) ([]net.IPAddr, error) {
 		lookups++
@@ -442,92 +440,111 @@ func TestDatagramDNSCacheRefreshUsesChangedAnswer(t *testing.T) {
 		}
 		return []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}, nil
 	})
-	route := &datagramRoute{}
-	resolved, _ := checkTestDatagramTarget(t, s, route, "refresh.example")
-	if resolved != "8.8.8.8" {
-		t.Fatalf("first answer = %q", resolved)
+	var cache datagramDNSCache
+	s.checkDatagramTarget(&cache, "refresh.example")
+	if got := s.checkDatagramTarget(&cache, "refresh.example"); got.addr != netip.MustParseAddr("8.8.8.8") || lookups != 1 {
+		t.Fatalf("unexpired answer = %v, lookups = %d", got.addr, lookups)
+	}
+	if ttl := time.Until(cache.entries["refresh.example"].expires); ttl > datagramDNSPositiveTTL || ttl < datagramDNSPositiveTTL-5*time.Second {
+		t.Fatalf("positive ttl = %v", ttl)
 	}
 
-	resolved, _ = checkTestDatagramTarget(t, s, route, "refresh.example")
-	if resolved != "8.8.8.8" || lookups != 1 {
-		t.Fatalf("unexpired answer = %q, lookups = %d", resolved, lookups)
-	}
-	route.dnsMu.Lock()
-	entry := route.dnsCache["refresh.example"]
-	entry.expiresAt = time.Now().Add(-time.Second)
-	route.dnsCache["refresh.example"] = entry
-	route.dnsMu.Unlock()
-
-	resolved, blocked := checkTestDatagramTarget(t, s, route, "refresh.example")
-	if blocked || resolved != "1.1.1.1" || lookups != 2 {
-		t.Fatalf("refreshed answer = %q, blocked = %v, lookups = %d", resolved, blocked, lookups)
+	expireDatagramDNS(&cache, "refresh.example")
+	got := s.checkDatagramTarget(&cache, "refresh.example")
+	if got.blocked || got.addr != netip.MustParseAddr("1.1.1.1") || lookups != 2 {
+		t.Fatalf("refreshed answer = %+v, lookups = %d", got, lookups)
 	}
 }
 
-func TestDatagramDNSCacheRechecksTargets(t *testing.T) {
-	t.Run("Private", func(t *testing.T) {
-		lookups := 0
-		s := newDatagramDNSTestServer(false, func(_ context.Context, host string) ([]net.IPAddr, error) {
-			lookups++
-			return []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}}, nil
-		})
-		route := &datagramRoute{}
-		if _, blocked := checkTestDatagramTarget(t, s, route, "private.example"); blocked {
-			t.Fatal("private target blocked while block_private_targets is false")
+func TestDatagramDNSNegativeCache(t *testing.T) {
+	lookups := 0
+	s := newDatagramDNSTestServer(true, func(_ context.Context, host string) ([]net.IPAddr, error) {
+		lookups++
+		if lookups == 1 {
+			return nil, errors.New("no such host")
 		}
-		*s.config.Security.BlockPrivateTargets = true
-		if _, blocked := checkTestDatagramTarget(t, s, route, "private.example"); !blocked {
-			t.Fatal("cached private target was not rechecked")
-		}
-		if lookups != 1 {
-			t.Fatalf("lookups = %d, want 1", lookups)
-		}
+		return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
 	})
+	var cache datagramDNSCache
 
-	t.Run("Metadata", func(t *testing.T) {
-		lookups := 0
-		s := newDatagramDNSTestServer(false, func(_ context.Context, host string) ([]net.IPAddr, error) {
-			lookups++
-			return []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}, nil
-		})
-		route := &datagramRoute{}
-		for range 2 {
-			if _, blocked := checkTestDatagramTarget(t, s, route, "metadata.example"); !blocked {
-				t.Fatal("cached metadata target was not blocked")
+	first := s.checkDatagramTarget(&cache, "bad.example")
+	if first.err == nil || !first.fresh {
+		t.Fatalf("first = %+v, want fresh error", first)
+	}
+	for range 3 {
+		got := s.checkDatagramTarget(&cache, "bad.example")
+		if got.err == nil || got.fresh {
+			t.Fatalf("cached = %+v, want cached error", got)
+		}
+	}
+	if lookups != 1 {
+		t.Fatalf("lookups = %d, want 1", lookups)
+	}
+	if ttl := time.Until(cache.entries["bad.example"].expires); ttl > datagramDNSNegativeTTL {
+		t.Fatalf("negative ttl = %v", ttl)
+	}
+
+	expireDatagramDNS(&cache, "bad.example")
+	if got := s.checkDatagramTarget(&cache, "bad.example"); got.err != nil || lookups != 2 {
+		t.Fatalf("after expiry = %+v, lookups = %d", got, lookups)
+	}
+}
+
+func TestDatagramDNSCacheBlockedNames(t *testing.T) {
+	for name, answer := range map[string]string{"Private": "10.0.0.1", "Metadata": "169.254.169.254"} {
+		t.Run(name, func(t *testing.T) {
+			lookups := 0
+			s := newDatagramDNSTestServer(true, func(_ context.Context, host string) ([]net.IPAddr, error) {
+				lookups++
+				return []net.IPAddr{{IP: net.ParseIP(answer)}}, nil
+			})
+			var cache datagramDNSCache
+			for i := range 3 {
+				got := s.checkDatagramTarget(&cache, "rebind.example")
+				if !got.blocked || got.reason == "" || got.err != nil {
+					t.Fatalf("target = %+v, want blocked with reason", got)
+				}
+				if got.fresh != (i == 0) {
+					t.Fatalf("fresh = %v on lookup %d", got.fresh, i)
+				}
 			}
-		}
-		if lookups != 1 {
-			t.Fatalf("lookups = %d, want 1", lookups)
-		}
-	})
+			if lookups != 1 {
+				t.Fatalf("lookups = %d, want 1", lookups)
+			}
+			if ttl := time.Until(cache.entries["rebind.example"].expires); ttl > datagramDNSNegativeTTL {
+				t.Fatalf("blocked ttl = %v, want negative ttl", ttl)
+			}
+		})
+	}
 }
 
-func TestDatagramDNSCacheCapAndRouteInvalidation(t *testing.T) {
-	route := &datagramRoute{}
-	expiresAt := time.Now().Add(time.Hour)
-	for i := range datagramDNSCacheMaxEntries + 1 {
-		host := fmt.Sprintf("host-%03d.example", i)
-		route.storeDNS(host, net.ParseIP("8.8.8.8"), expiresAt.Add(time.Duration(i)*time.Second))
+func TestDatagramDNSCacheResetsWhenFull(t *testing.T) {
+	s := newDatagramDNSTestServer(true, func(_ context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
+	})
+	var cache datagramDNSCache
+	for i := range datagramDNSCacheMaxEntries {
+		s.checkDatagramTarget(&cache, fmt.Sprintf("host-%d.example", i))
 	}
-	if got := len(route.dnsCache); got != datagramDNSCacheMaxEntries {
+	if got := len(cache.entries); got != datagramDNSCacheMaxEntries {
 		t.Fatalf("cache size = %d, want %d", got, datagramDNSCacheMaxEntries)
 	}
-	if _, ok := route.cachedDNS("host-000.example", time.Now()); ok {
-		t.Fatal("oldest cache entry was not evicted")
+	s.checkDatagramTarget(&cache, "overflow.example")
+	if got := len(cache.entries); got != 1 {
+		t.Fatalf("cache size after overflow = %d, want 1", got)
 	}
-	if _, ok := route.cachedDNS(fmt.Sprintf("host-%03d.example", datagramDNSCacheMaxEntries), time.Now()); !ok {
-		t.Fatal("newest cache entry is missing")
-	}
+}
 
-	if !route.shutdown() {
-		t.Fatal("route was already closed")
-	}
-	if got := len(route.dnsCache); got != 0 {
-		t.Fatalf("cache size after route close = %d, want 0", got)
-	}
-	route.storeDNS("closed.example", net.ParseIP("8.8.8.8"), expiresAt)
-	if got := len(route.dnsCache); got != 0 {
-		t.Fatalf("cache size after closed-route insert = %d, want 0", got)
+func TestDatagramTargetProxyModeKeepsHostname(t *testing.T) {
+	lookups := 0
+	s := newDatagramDNSTestServer(true, func(context.Context, string) ([]net.IPAddr, error) {
+		lookups++
+		return nil, errors.New("must not resolve")
+	})
+	s.config.OutboundProxy.Enabled = true
+	got := s.checkDatagramTarget(&datagramDNSCache{}, "name.example")
+	if got.err != nil || got.blocked || got.addr.IsValid() || lookups != 0 {
+		t.Fatalf("proxy target = %+v, lookups = %d", got, lookups)
 	}
 }
 
@@ -537,15 +554,14 @@ func BenchmarkDatagramDNSCacheHit(b *testing.B) {
 		lookups.Add(1)
 		return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
 	})
-	route := &datagramRoute{}
-	if _, blocked, _, err := s.checkDatagramTarget(route, "benchmark.example"); err != nil || blocked {
-		b.Fatalf("benchmark setup: blocked = %v, err = %v", blocked, err)
+	var cache datagramDNSCache
+	if got := s.checkDatagramTarget(&cache, "benchmark.example"); got.err != nil || got.blocked {
+		b.Fatalf("benchmark setup: %+v", got)
 	}
 	b.ResetTimer()
 	for b.Loop() {
-		_, blocked, _, err := s.checkDatagramTarget(route, "benchmark.example")
-		if err != nil || blocked {
-			b.Fatalf("cached target: blocked = %v, err = %v", blocked, err)
+		if got := s.checkDatagramTarget(&cache, "benchmark.example"); got.err != nil || got.blocked {
+			b.Fatalf("cached target: %+v", got)
 		}
 	}
 	if got := lookups.Load(); got != 1 {
