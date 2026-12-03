@@ -712,3 +712,28 @@ func TestReceiveProxyDatagramsCloseUnblocksRead(t *testing.T) {
 		t.Fatalf("routes after receive exit = %d, want 0", remaining)
 	}
 }
+
+// A zoned literal makes net.ParseIP return nil; it must not slip past the
+// private-target and metadata checks on either the direct or proxy path.
+func TestZonedIPv6LiteralIsBlocked(t *testing.T) {
+	hosts := []string{"::1%x", "fd00:ec2::254%eth0", "::ffff:10.0.0.1%eth0", "fe80::1%lo", "::ffff:169.254.169.254%a", "2001:db8::1%x"}
+	direct := newDatagramDNSTestServer(true, func(context.Context, string) ([]net.IPAddr, error) {
+		t.Fatal("zoned literal must not reach the resolver")
+		return nil, nil
+	})
+	for _, h := range hosts {
+		if got := direct.checkDatagramTarget(&datagramDNSCache{}, h); !got.blocked {
+			t.Errorf("direct datagram target %q not blocked", h)
+		}
+		if blocked, _ := direct.targetBlocked(h, ""); !blocked {
+			t.Errorf("targetBlocked(%q, \"\") not blocked", h)
+		}
+	}
+	proxy := newDatagramDNSTestServer(false, nil)
+	proxy.config.OutboundProxy.Enabled = true
+	for _, h := range hosts {
+		if got := proxy.checkDatagramTarget(&datagramDNSCache{}, h); !got.blocked {
+			t.Errorf("proxy datagram target %q not blocked", h)
+		}
+	}
+}

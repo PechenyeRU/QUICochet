@@ -1593,6 +1593,13 @@ func isCloudMetadataTarget(host string) bool {
 // performed locally (direct path), or empty in proxy mode.
 // Returns (blocked, reason).
 func (s *Server) targetBlocked(host, resolvedHost string) (bool, string) {
+	// net.ParseIP returns nil for a zoned literal ("::1%x"), which would skip
+	// every IP check below, while the dial or send ignores the zone.
+	for _, h := range []string{host, resolvedHost} {
+		if a, err := netip.ParseAddr(h); err == nil && a.Zone() != "" {
+			return true, "zoned IPv6 literal"
+		}
+	}
 	// Cloud metadata endpoints first — these are always blocked.
 	if isCloudMetadataTarget(host) {
 		return true, "cloud metadata endpoint"
