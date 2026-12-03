@@ -19,6 +19,9 @@ package congestion
 //     limited from the moment its packets in flight drop to zero until it delivers new data.
 //   - Spurious loss undo (bbr3_undo_cwnd) runs when every packet lost in the latest episode has
 //     been reported spurious.
+//   - Loss lowers bw_lo and inflight_lo only when the loss rate of the loss round exceeds the
+//     inflight_hi loss threshold. The reference cuts them on any loss, so random loss well below
+//     the threshold pins cwnd to the delivered data and leaves no headroom.
 
 import (
 	"fmt"
@@ -243,6 +246,8 @@ type bbr3Sender struct {
 	drainRounds       uint32
 
 	lossRoundDelivered uint64
+	lossRoundLost      uint64 // b.lost when the loss round began
+	lossRoundAcked     uint64 // b.delivered when the loss round began
 	undoBwLo           uint64
 	undoInflightLo     uint64
 	undoInflightHi     uint64
@@ -771,11 +776,24 @@ func (b *bbr3Sender) adaptLowerBounds(rs *b3RS) {
 	if b3NoLower || b.isProbingBandwidth() {
 		return
 	}
-	if b.lossInRound {
+	if b.lossInRound && b.isLossRoundTooHigh() {
 		b.initLowerBounds(true)
 		b.bwLo, b.inflightLo = b.lossLowerBounds()
 	}
 	b.bwLo = max(1, b.bwLo)
+}
+
+// isLossRoundTooHigh applies the inflight_hi loss threshold to the bytes lost and delivered
+// since the loss round began.
+func (b *bbr3Sender) isLossRoundTooHigh() bool {
+	lost := b.lost - b.lossRoundLost
+	tooHigh, _ := b.isInflightTooHigh(&b3RS{lost: lost, txInFlight: b.delivered - b.lossRoundAcked + lost})
+	return tooHigh
+}
+
+func (b *bbr3Sender) startLossRateRound() {
+	b.lossRoundLost = b.lost
+	b.lossRoundAcked = b.delivered
 }
 
 func (b *bbr3Sender) resetLowerBounds() {
@@ -785,6 +803,7 @@ func (b *bbr3Sender) resetLowerBounds() {
 
 func (b *bbr3Sender) resetCongestionSignals() {
 	b.lossInRound = false
+	b.startLossRateRound()
 	b.bwLatest = 0
 	b.inflightLatest = 0
 }
@@ -823,6 +842,7 @@ func (b *bbr3Sender) updateCongestionSignals(rs *b3RS) {
 	}
 	b.adaptLowerBounds(rs)
 	b.lossInRound = false
+	b.startLossRateRound()
 }
 
 func (b *bbr3Sender) isRenoCoexistenceProbeTime() bool {
@@ -1126,6 +1146,7 @@ func (b *bbr3Sender) undoCwnd() {
 	b.lossEventsInRound = 0
 	b.lossRoundStart = false
 	b.lossRoundDelivered = b.delivered
+	b.startLossRateRound()
 	b.bwLo = max(b.bwLo, b.undoBwLo)
 	b.inflightLo = max(b.inflightLo, b.undoInflightLo)
 	b.inflightHi = max(b.inflightHi, b.undoInflightHi)
@@ -1490,7 +1511,7 @@ func (b *bbr3Sender) GetCongestionWindow() protocol.ByteCount {
 	return protocol.ByteCount(b.cwnd)
 }
 
-// b3LossThresh is the per-round loss rate above which the model lowers inflight_hi (2%). QG_BBR_LOSS_THRESH=<percent>
+// b3LossThresh is the per-round loss rate above which the model lowers inflight_hi, bw_lo and inflight_lo (2%). QG_BBR_LOSS_THRESH=<percent>
 // overrides it, and QG_BBR_NO_LOWER=1 turns off the loss-driven lowering of bw_lo and inflight_lo. Both are
 // measurement knobs for the loss-response experiment, not part of the reference.
 var b3LossThresh uint64 = b3Unit * 2 / 100
