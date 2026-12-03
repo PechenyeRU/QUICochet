@@ -1108,6 +1108,9 @@ func (b *bbr3Sender) main(rs *b3RS) {
 func (b *bbr3Sender) noteLoss() {
 	if !b.lossInRound {
 		b.lossRoundDelivered = b.delivered
+		// The loss rate window starts with the loss round, so a burst counts
+		// the same wherever it falls in the previous round.
+		b.lossRoundAcked = b.delivered
 	}
 	b.lossInRound = true
 }
