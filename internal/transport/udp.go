@@ -616,11 +616,14 @@ var pktinfoDataOffset = unix.CmsgLen(0)
 // buildPktinfo4 writes an IP_PKTINFO cmsg into buf. buf must be at
 // least unix.CmsgSpace(pktinfo4Size) bytes. Sets ipi_spec_dst to src
 // (the spoofed source IP), ipi_ifindex to 0 (kernel picks interface).
+// It returns the cmsg slice to pass as oob: the pooled buffer also has
+// room for UDP_SEGMENT, and trailing zero bytes make sendmsg fail with
+// EINVAL.
 //
 // struct in_pktinfo { int ipi_ifindex; struct in_addr ipi_spec_dst;
 //
 //	struct in_addr ipi_addr; }
-func buildPktinfo4(buf []byte, src *[4]byte) {
+func buildPktinfo4(buf []byte, src *[4]byte) []byte {
 	h := (*unix.Cmsghdr)(unsafe.Pointer(&buf[0]))
 	h.Level = unix.SOL_IP
 	h.Type = unix.IP_PKTINFO
@@ -629,17 +632,19 @@ func buildPktinfo4(buf []byte, src *[4]byte) {
 	data := buf[pktinfoDataOffset : pktinfoDataOffset+pktinfo4Size]
 	clear(data)             // ipi_ifindex + ipi_addr stay zero
 	copy(data[4:8], src[:]) // ipi_spec_dst = spoofed source IP
+	return buf[:unix.CmsgSpace(pktinfo4Size)]
 }
 
 // buildPktinfo6 writes an IPV6_PKTINFO cmsg into buf. buf must be at
 // least unix.CmsgSpace(pktinfo6Size) bytes. Sets ipi6_addr to src
 // (the spoofed source IPv6, or v4-mapped form for dual-stack v4
-// sends), ipi6_ifindex to 0 (kernel picks the interface).
+// sends), ipi6_ifindex to 0 (kernel picks the interface). It returns
+// the cmsg slice to pass as oob, like buildPktinfo4.
 //
 // struct in6_pktinfo { struct in6_addr ipi6_addr;
 //
 //	uint32_t       ipi6_ifindex; }
-func buildPktinfo6(buf []byte, src *[16]byte) {
+func buildPktinfo6(buf []byte, src *[16]byte) []byte {
 	h := (*unix.Cmsghdr)(unsafe.Pointer(&buf[0]))
 	h.Level = unix.IPPROTO_IPV6
 	h.Type = unix.IPV6_PKTINFO
@@ -648,6 +653,7 @@ func buildPktinfo6(buf []byte, src *[16]byte) {
 	data := buf[pktinfoDataOffset : pktinfoDataOffset+pktinfo6Size]
 	clear(data)             // ipi6_ifindex stays zero
 	copy(data[:16], src[:]) // ipi6_addr = spoofed source IPv6
+	return buf[:unix.CmsgSpace(pktinfo6Size)]
 }
 
 // fnv1aIndex is the shared FNV-1a-based per-flow hash used by SrcPool.

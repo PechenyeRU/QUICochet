@@ -458,9 +458,9 @@ func (t *ICMPTransport) sendIPv6Sendmsg(payload []byte, dstIP net.IP) error {
 	dest := netip.AddrPortFrom(netip.AddrFrom16([16]byte(dstIP16)), 0)
 
 	oobPtr := oobPool6.Get().(*[]byte)
-	buildPktinfo6(*oobPtr, src)
+	oob := buildPktinfo6(*oobPtr, src)
 
-	err := sendmsgTo(t.sendFd6, buf, *oobPtr, dest, 0)
+	err := sendmsgTo(t.sendFd6, buf, oob, dest, 0)
 	oobPool6.Put(oobPtr)
 	sendBufPool.Put(bufPtr)
 
@@ -501,9 +501,9 @@ func (t *ICMPTransport) sendIPv4Sendmsg(payload []byte, dstIP net.IP) error {
 	dest := netip.AddrPortFrom(netip.AddrFrom4([4]byte(dstIP4)), 0)
 
 	oobPtr := oobPool4.Get().(*[]byte)
-	buildPktinfo4(*oobPtr, src)
+	oob := buildPktinfo4(*oobPtr, src)
 
-	err := sendmsgTo(t.sendFd, buf, *oobPtr, dest, 0)
+	err := sendmsgTo(t.sendFd, buf, oob, dest, 0)
 	oobPool4.Put(oobPtr)
 	sendBufPool.Put(bufPtr)
 

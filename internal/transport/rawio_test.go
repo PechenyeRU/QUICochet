@@ -389,3 +389,48 @@ func TestWaitReadableReportsPendingSocketError(t *testing.T) {
 		t.Fatal("waitReadable spun on POLLERR instead of reporting the fd ready")
 	}
 }
+
+// The oob pools also reserve room for UDP_SEGMENT. Passing the whole
+// pooled buffer gives the kernel a zero-length cmsg and sendmsg fails
+// with EINVAL, so callers must send the slice that buildPktinfo returns.
+func TestBuildPktinfoReturnsSendableSlice(t *testing.T) {
+	payload := []byte("pktinfo")
+
+	t.Run("IPv4", func(t *testing.T) {
+		rx := listenUDPOrSkip(t, "udp4", "127.0.0.1:0")
+		tx := listenUDPOrSkip(t, "udp4", "127.0.0.1:0")
+		dst := rx.LocalAddr().(*net.UDPAddr).AddrPort()
+		oobPtr := oobPool4.Get().(*[]byte)
+		defer oobPool4.Put(oobPtr)
+
+		oob := buildPktinfo4(*oobPtr, &[4]byte{127, 0, 0, 1})
+		if err := sendmsgTo(udpConnFd(t, tx), payload, *oobPtr, dst, 0); err != unix.EINVAL {
+			t.Fatalf("full pooled buffer: got %v, want EINVAL", err)
+		}
+		if err := sendmsgTo(udpConnFd(t, tx), payload, oob, dst, 0); err != nil {
+			t.Fatalf("returned slice: %v", err)
+		}
+		if got := readDatagram(t, rx); !bytes.Equal(got, payload) {
+			t.Fatalf("payload mismatch: got %q", got)
+		}
+	})
+
+	t.Run("IPv6", func(t *testing.T) {
+		rx := listenUDPOrSkip(t, "udp6", "[::1]:0")
+		tx := listenUDPOrSkip(t, "udp6", "[::1]:0")
+		dst := rx.LocalAddr().(*net.UDPAddr).AddrPort()
+		oobPtr := oobPool6.Get().(*[]byte)
+		defer oobPool6.Put(oobPtr)
+
+		oob := buildPktinfo6(*oobPtr, &[16]byte{15: 1})
+		if err := sendmsgTo(udpConnFd(t, tx), payload, *oobPtr, dst, 0); err != unix.EINVAL {
+			t.Fatalf("full pooled buffer: got %v, want EINVAL", err)
+		}
+		if err := sendmsgTo(udpConnFd(t, tx), payload, oob, dst, 0); err != nil {
+			t.Fatalf("returned slice: %v", err)
+		}
+		if got := readDatagram(t, rx); !bytes.Equal(got, payload) {
+			t.Fatalf("payload mismatch: got %q", got)
+		}
+	})
+}
