@@ -339,3 +339,53 @@ func TestUDPTransportAcceptSrc(t *testing.T) {
 		t.Errorf("acceptSrc allocs/op = %v, want 0", allocs)
 	}
 }
+
+// A pending socket error shows up as POLLERR without POLLIN. waitReadable
+// must report the fd as ready so the caller's recvfrom clears the error,
+// instead of polling again forever.
+func TestWaitReadableReportsPendingSocketError(t *testing.T) {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	// A closed loopback port: the send triggers an ICMP port unreachable,
+	// which sets a pending ECONNREFUSED on the connected socket.
+	closed, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := closed.LocalAddr().(*net.UDPAddr).Port
+	closed.Close()
+	if err := unix.Connect(fd, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unix.Write(fd, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var pipe [2]int
+	if err := unix.Pipe(pipe[:]); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(pipe[0])
+	defer unix.Close(pipe[1])
+
+	type result struct {
+		ready bool
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		r4, _, err := waitReadable(fd, -1, pipe[0])
+		done <- result{r4, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil || !r.ready {
+			t.Fatalf("waitReadable = ready %v, err %v; want ready, nil", r.ready, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		unix.Write(pipe[1], []byte{1}) // release the spinning goroutine
+		t.Fatal("waitReadable spun on POLLERR instead of reporting the fd ready")
+	}
+}

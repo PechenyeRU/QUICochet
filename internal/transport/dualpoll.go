@@ -64,8 +64,12 @@ func waitReadable(fd4, fd6, shutPipeRd int) (ready4, ready6 bool, err error) {
 		if fds[pipeIdx].Revents&unix.POLLIN != 0 {
 			return false, false, ErrConnectionClosed
 		}
-		ready4 = v4Idx >= 0 && fds[v4Idx].Revents&unix.POLLIN != 0
-		ready6 = v6Idx >= 0 && fds[v6Idx].Revents&unix.POLLIN != 0
+		// POLLERR without POLLIN means a pending socket error (e.g. after an
+		// ICMP unreachable). Only recvfrom clears it, so treat it as ready;
+		// otherwise poll returns at once forever and the loop spins.
+		const ready = unix.POLLIN | unix.POLLERR | unix.POLLHUP | unix.POLLNVAL
+		ready4 = v4Idx >= 0 && fds[v4Idx].Revents&ready != 0
+		ready6 = v6Idx >= 0 && fds[v6Idx].Revents&ready != 0
 		return ready4, ready6, nil
 	}
 }
