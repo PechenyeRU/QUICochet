@@ -1087,3 +1087,24 @@ func TestResolveAdminSocket(t *testing.T) {
 		}
 	})
 }
+
+func TestValidatePMTUDRequiresNoObfuscation(t *testing.T) {
+	for _, tc := range []struct {
+		mode    string
+		wantErr bool
+	}{
+		{"", false},
+		{"none", false},
+		{"standard", true},
+		{"paranoid", true},
+	} {
+		cfg := validClientConfig()
+		cfg.QUIC.EnablePathMTUDiscovery = true
+		cfg.Obfuscation.Mode = tc.mode
+		err := cfg.Validate()
+		got := err != nil && strings.Contains(err.Error(), "enable_path_mtu_discovery")
+		if got != tc.wantErr {
+			t.Errorf("mode=%q: pmtud error=%v, want %v (err: %v)", tc.mode, got, tc.wantErr, err)
+		}
+	}
+}
