@@ -1267,12 +1267,13 @@ func (b *bbr3Sender) OnPacketSent(sentTime monotime.Time, bytesInFlight protocol
 
 func (b *bbr3Sender) OnPacketSentWithEncryptionLevel(sentTime monotime.Time, bytesInFlight protocol.ByteCount, pn protocol.PacketNumber, bytes protocol.ByteCount, isRetransmittable bool, encLevel protocol.EncryptionLevel) {
 	b.flush()
-	b.pacer.SentPacket(sentTime, bytes)
 	key := newB3PacketKey(pn, encLevel)
 	b.lastSent[key.encLevel] = key
 	if !isRetransmittable {
+		// quic-go sends ACK-only packets past the pacer. They take no budget.
 		return
 	}
+	b.pacer.SentPacket(sentTime, bytes)
 	b.now = sentTime
 	if b.inflight == 0 {
 		// tcp_rate_skb_sent: restart of the delivery clocks after idle
