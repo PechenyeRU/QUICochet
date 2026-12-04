@@ -409,15 +409,7 @@ func NewServer(cfg *config.Config, serverKeyPair *crypto.KeyPair, peerHashes map
 		if cfg.OutboundProxy.Username != "" {
 			auth = &proxy.Auth{User: cfg.OutboundProxy.Username, Password: cfg.OutboundProxy.Password}
 		}
-		proxyDialer, err := proxy.SOCKS5("tcp", cfg.OutboundProxy.Address, auth, proxy.Direct)
-		if err != nil {
-			return nil, fmt.Errorf("create outbound proxy dialer: %w", err)
-		}
-		ctxDialer, ok := proxyDialer.(proxy.ContextDialer)
-		if !ok {
-			return nil, fmt.Errorf("outbound proxy dialer does not support ContextDialer")
-		}
-		s.dialer = ctxDialer
+		s.dialer = &socksHalfCloseDialer{addr: cfg.OutboundProxy.Address, auth: auth}
 	} else {
 		s.dialer = &net.Dialer{}
 	}
