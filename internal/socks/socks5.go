@@ -74,11 +74,14 @@ type StreamHandler func(target string, tcpConn net.Conn) error
 // The handler owns the lifecycle of both connections.
 type UDPAssociateHandler func(target string, tcpConn net.Conn, udpConn *net.UDPConn) error
 
-// ParseUDPAssociateTarget requires a nonzero client port. The handler pins
-// the IP from the TCP control connection, so an unspecified IP is valid.
+// ParseUDPAssociateTarget parses the client endpoint of a UDP ASSOCIATE
+// request. The handler pins the IP from the TCP control connection, so an
+// unspecified IP is valid. Port 0 means the client does not know its UDP
+// port (RFC 1928): the handler takes the port of the first valid datagram
+// from the control IP.
 func ParseUDPAssociateTarget(target string) (*net.UDPAddr, error) {
 	endpoint, err := netip.ParseAddrPort(target)
-	if err != nil || endpoint.Port() == 0 {
+	if err != nil {
 		return nil, ErrInvalidAddress
 	}
 	return &net.UDPAddr{IP: endpoint.Addr().AsSlice(), Port: int(endpoint.Port()), Zone: endpoint.Addr().Zone()}, nil

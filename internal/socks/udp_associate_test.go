@@ -3,18 +3,17 @@ package socks
 import (
 	"io"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestParseUDPAssociateTarget(t *testing.T) {
-	for _, target := range []string{"127.0.0.1:12345", "[::1]:12345", "0.0.0.0:12345", "[::]:12345"} {
+	for _, target := range []string{"127.0.0.1:12345", "[::1]:12345", "0.0.0.0:12345", "[::]:12345", "0.0.0.0:0", "127.0.0.1:0", "[::]:0"} {
 		if _, err := ParseUDPAssociateTarget(target); err != nil {
 			t.Errorf("ParseUDPAssociateTarget(%q): %v", target, err)
 		}
 	}
-	for _, target := range []string{"0.0.0.0:0", "127.0.0.1:0", "[::]:0", "example.com:12345", "invalid"} {
+	for _, target := range []string{"example.com:12345", "invalid"} {
 		if _, err := ParseUDPAssociateTarget(target); err == nil {
 			t.Errorf("ParseUDPAssociateTarget(%q) succeeded, want error", target)
 		}
@@ -35,10 +34,13 @@ func writeUDPAssociateNoAuth(t *testing.T, conn net.Conn) {
 	}
 }
 
-func TestUDPAssociateRejectsWildcard(t *testing.T) {
-	var handlerCalls atomic.Int32
-	handler := func(string, net.Conn, *net.UDPConn) error {
-		handlerCalls.Add(1)
+// RFC 1928 lets a client that does not know its UDP port declare 0.0.0.0:0.
+func TestUDPAssociateAcceptsWildcard(t *testing.T) {
+	targets := make(chan string, 1)
+	handler := func(target string, tcpConn net.Conn, udpConn *net.UDPConn) error {
+		targets <- target
+		_ = udpConn.Close()
+		_ = tcpConn.Close()
 		return nil
 	}
 	srv, err := NewStreamServer("127.0.0.1:0", nil, handler, nil)
@@ -60,11 +62,16 @@ func TestUDPAssociateRejectsWildcard(t *testing.T) {
 	if _, err := io.ReadFull(conn, reply); err != nil {
 		t.Fatal(err)
 	}
-	if reply[1] != ReplyAddrNotSupported {
-		t.Fatalf("reply code = %d, want %d", reply[1], ReplyAddrNotSupported)
+	if reply[1] != ReplySuccess {
+		t.Fatalf("reply code = %d, want %d", reply[1], ReplySuccess)
 	}
-	if handlerCalls.Load() != 0 {
-		t.Fatal("wildcard association reached the handler")
+	select {
+	case target := <-targets:
+		if target != "0.0.0.0:0" {
+			t.Fatalf("handler target = %q, want 0.0.0.0:0", target)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("wildcard association did not reach the handler")
 	}
 }
 

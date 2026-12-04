@@ -197,20 +197,53 @@ func TestHandleUDPUsesControlIPWithDeclaredPort(t *testing.T) {
 	waitUDPClientAddr(t, assoc, &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 12345})
 }
 
-func TestHandleUDPRejectsWildcardAssociation(t *testing.T) {
-	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+// A client that declares 0.0.0.0:0 gets the port of its first valid datagram
+// from the control IP. Invalid datagrams do not fix the port, and other
+// senders on the same IP are dropped after it is fixed.
+func TestHandleUDPLearnsWildcardPortFromFirstDatagram(t *testing.T) {
+	loopback := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	relay, err := net.ListenUDP("udp4", loopback)
 	if err != nil {
 		t.Fatalf("listen relay UDP: %v", err)
 	}
+	original, err := net.ListenUDP("udp4", loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	stranger, err := net.ListenUDP("udp4", loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stranger.Close()
+
 	client := &Client{stopCh: make(chan struct{})}
 	controlClient, controlServer := net.Pipe()
 	defer controlClient.Close()
-
-	if err := client.handleUDP("0.0.0.0:0", controlServer, relay); err == nil {
-		t.Fatal("expected wildcard UDP association to be rejected")
+	wrapped := &udpAssociationControlConn{
+		Conn:   controlServer,
+		remote: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 45678},
 	}
-	client.udpAssociations.Range(func(_, _ any) bool {
-		t.Fatal("wildcard UDP association was registered")
-		return false
-	})
+	done := make(chan error, 1)
+	go func() { done <- client.handleUDP("0.0.0.0:0", wrapped, relay) }()
+	defer func() {
+		controlServer.Close()
+		relay.Close()
+		<-done
+	}()
+
+	assoc := waitUDPAssociation(t, client)
+	unset := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+	waitUDPClientAddr(t, assoc, unset)
+
+	sendClientSOCKSUDPDatagram(t, stranger, relay, []byte{1, 2, 3}) // not a SOCKS UDP header
+	assertUDPClientAddrStays(t, assoc, unset)
+
+	originalAddr := original.LocalAddr().(*net.UDPAddr)
+	sendClientSOCKSUDPDatagram(t, original, relay, clientSOCKSUDPDatagram("first"))
+	waitUDPClientAddr(t, assoc, originalAddr)
+
+	sendClientSOCKSUDPDatagram(t, stranger, relay, clientSOCKSUDPDatagram("hijack"))
+	assertUDPClientAddrStays(t, assoc, originalAddr)
+	assertUDPAssociationReplyGoesToOriginal(t, &udpAssociationTest{client: client, relay: relay, original: original, stranger: stranger}, assoc)
 }

@@ -803,7 +803,10 @@ func (c *Client) handleUDP(target string, tcpConn net.Conn, udpConn *net.UDPConn
 		}
 
 		registeredAddr := assoc.clientAddr.Load()
-		if !clientAddr.IP.Equal(registeredAddr.IP) || clientAddr.Port != registeredAddr.Port {
+		if !clientAddr.IP.Equal(registeredAddr.IP) {
+			continue
+		}
+		if registeredAddr.Port != 0 && clientAddr.Port != registeredAddr.Port {
 			continue
 		}
 
@@ -813,6 +816,11 @@ func (c *Client) handleUDP(target string, tcpConn net.Conn, udpConn *net.UDPConn
 		}
 		if !validDatagramAddress(buf[3:n]) {
 			continue
+		}
+		if registeredAddr.Port == 0 {
+			// The client declared port 0: the first valid datagram from the
+			// control IP fixes the port for the rest of the association.
+			assoc.clientAddr.Store(&net.UDPAddr{IP: registeredAddr.IP, Port: clientAddr.Port, Zone: registeredAddr.Zone})
 		}
 
 		// Skip RSV(2) + FRAG(1), keep ATYP+ADDR+PORT+DATA
@@ -894,7 +902,7 @@ func (c *Client) receiveDatagrams(sess *quic.Conn) {
 
 		assoc := val.(*udpAssoc)
 		clientAddr := assoc.clientAddr.Load()
-		if clientAddr == nil {
+		if clientAddr == nil || clientAddr.Port == 0 {
 			continue
 		}
 

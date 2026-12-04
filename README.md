@@ -646,7 +646,7 @@ The admin socket and host root are trusted. An upstream outbound proxy is truste
 
 Resource limits for authorized peers protect service stability and contain accidents. They are not a defense against a malicious peer.
 
-SOCKS UDP associations pin the public TCP-control IP and the declared UDP port. NAT mappings that change the UDP port are unsupported because the protocol cannot authenticate the first datagram securely.
+SOCKS UDP associations pin the public TCP-control IP and the declared UDP port. A client that declares port 0 (RFC 1928 allows it when the client does not know its port) gets the port of its first valid datagram from the control IP. Until that datagram arrives, another sender on the same IP can take the association, because the protocol cannot authenticate UDP datagrams. NAT mappings that change the UDP port after that are unsupported.
 
 ### Private Target Blocking
 
