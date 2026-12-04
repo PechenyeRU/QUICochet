@@ -58,6 +58,38 @@ func (l *b3TestLink) send(now monotime.Time) {
 	l.queue = append(l.queue, b3TestPacket{pn: l.nextPN, sent: now})
 }
 
+// A receiver of a bulk transfer sends about one small ack-eliciting packet per
+// millisecond (ACK + PING). Its packets in flight never drop to zero. These
+// samples must not end startup: the next flow on the connection would start
+// from a bandwidth estimate of a few kilobytes per second.
+func TestBBR3ControlOnlyFlowStaysInStartup(t *testing.T) {
+	l := newB3TestLink(t, 100*time.Millisecond, 33)
+	for range 8000 {
+		now := l.advance(time.Millisecond)
+		if !l.canSend(now) {
+			t.Fatalf("control-only flow blocked: cwnd=%d inflight=%d pacing=%d B/s", l.s.cwnd, l.inflight, l.s.pacingRate)
+		}
+		l.s.OnPacketWithoutData()
+		l.send(now)
+	}
+	l.advance(0)
+	if l.s.fullBwReached {
+		t.Fatalf("control-only flow left startup: mode=%d bw=%d B/s pacing=%d B/s", l.s.mode, l.s.bw(), l.s.pacingRate)
+	}
+}
+
+// The same flow with data in its packets is a real path sample and ends startup.
+func TestBBR3SparseDataFlowLeavesStartup(t *testing.T) {
+	l := newB3TestLink(t, 100*time.Millisecond, 33)
+	for range 8000 {
+		l.send(l.advance(time.Millisecond))
+	}
+	l.advance(0)
+	if !l.s.fullBwReached {
+		t.Fatal("sparse data flow never left startup")
+	}
+}
+
 func TestBBR3AckOnlyPacketsTakeNoPacingBudget(t *testing.T) {
 	l := newB3TestLink(t, 100*time.Millisecond, 1252)
 	now := l.advance(time.Millisecond)

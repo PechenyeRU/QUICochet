@@ -128,6 +128,7 @@ type sentPacketHandler struct {
 	congSpurious          congestionSpuriousLossWithEncryptionLevel
 	congSpuriousNoLevel   congestionSpuriousLoss
 	congDropPacketNumbers congestionPacketNumberSpaceDropper
+	congNoData            congestionPacketWithoutData
 	rttStats              *utils.RTTStats
 	connStats             *utils.ConnectionStats
 
@@ -173,6 +174,9 @@ type (
 	congestionPacketNumberSpaceDropper interface {
 		DropPacketNumberSpace(protocol.EncryptionLevel)
 	}
+	congestionPacketWithoutData interface {
+		OnPacketWithoutData()
+	}
 )
 
 func (h *sentPacketHandler) setCongestion(c congestion.SendAlgorithmWithDebugInfos) {
@@ -183,6 +187,20 @@ func (h *sentPacketHandler) setCongestion(c congestion.SendAlgorithmWithDebugInf
 	h.congSpurious, _ = c.(congestionSpuriousLossWithEncryptionLevel)
 	h.congSpuriousNoLevel, _ = c.(congestionSpuriousLoss)
 	h.congDropPacketNumbers, _ = c.(congestionPacketNumberSpaceDropper)
+	h.congNoData, _ = c.(congestionPacketWithoutData)
+}
+
+// carriesData reports whether a packet has STREAM or DATAGRAM frames.
+func carriesData(streamFrames []StreamFrame, frames []Frame) bool {
+	if len(streamFrames) > 0 {
+		return true
+	}
+	for _, f := range frames {
+		if _, ok := f.Frame.(*wire.DatagramFrame); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // clientAddressValidated indicates whether the address was validated beforehand by an address validation token.
@@ -377,6 +395,9 @@ func (h *sentPacketHandler) SentPacket(
 		if h.numProbesToSend > 0 {
 			h.numProbesToSend--
 		}
+	}
+	if isAckEliciting && h.congNoData != nil && !carriesData(streamFrames, frames) {
+		h.congNoData.OnPacketWithoutData()
 	}
 	if h.congSent != nil {
 		h.congSent.OnPacketSentWithEncryptionLevel(t, h.bytesInFlight, pn, size, isAckEliciting, encLevel)

@@ -17,6 +17,7 @@ package congestion
 //   - "Recovery" starts at the first lost packet and ends when a packet sent after it is acked.
 //   - There is no application-limited signal from quic-go. A flow is treated as application
 //     limited from the moment its packets in flight drop to zero until it delivers new data.
+//     An ack-eliciting packet without STREAM or DATAGRAM frames is application limited by itself.
 //   - Spurious loss undo (bbr3_undo_cwnd) runs when every packet lost in the latest episode has
 //     been reported spurious.
 //   - Loss lowers bw_lo and inflight_lo only when the loss rate of the loss round exceeds the
@@ -191,6 +192,7 @@ type bbr3Sender struct {
 	pkts           map[b3PacketKey]b3Pkt
 	sentSincePrune int
 	lastSent       [protocol.Encryption1RTT + 1]b3PacketKey // indexed by b3PacketKey.encLevel
+	noData         bool                                     // the next ack-eliciting packet has no STREAM or DATAGRAM frame
 	now            monotime.Time
 	pacingRate     uint64
 
@@ -1274,6 +1276,8 @@ func (b *bbr3Sender) OnPacketSentWithEncryptionLevel(sentTime monotime.Time, byt
 		return
 	}
 	b.pacer.SentPacket(sentTime, bytes)
+	noData := b.noData
+	b.noData = false
 	b.now = sentTime
 	if b.inflight == 0 {
 		// tcp_rate_skb_sent: restart of the delivery clocks after idle
@@ -1303,7 +1307,7 @@ func (b *bbr3Sender) OnPacketSentWithEncryptionLevel(sentTime monotime.Time, byt
 		firstTxTime:   b.firstTxTime,
 		txInFlight:    b.inflight,
 		txLost:        b.lost,
-		appLimited:    b.appLimited != 0,
+		appLimited:    b.appLimited != 0 || noData,
 	}
 	b.sentSincePrune++
 	if b.sentSincePrune >= b3PruneEvery {
@@ -1328,6 +1332,10 @@ func (b *bbr3Sender) CanSend(bytesInFlight protocol.ByteCount) bool {
 	b.dbgBIF = uint64(bytesInFlight)
 	return uint64(bytesInFlight) < b.cwnd
 }
+
+// OnPacketWithoutData runs before OnPacketSent for an ack-eliciting packet that carries only
+// control frames (PING, flow control, CRYPTO). Its delivery rate says nothing about the path.
+func (b *bbr3Sender) OnPacketWithoutData() { b.noData = true }
 
 func (b *bbr3Sender) MaybeExitSlowStart() { b.flush() }
 
